@@ -1,0 +1,482 @@
+import { STATIC_VIDEO_MODELS, findStaticModel } from "./models.mjs";
+import { createVideoHelper, getTaskHelper, isTaskNotFoundError } from "./tools.mjs";
+
+const ASPECT_RATIO_CANDIDATES = [
+  ["16:9", 16 / 9],
+  ["9:16", 9 / 16],
+  ["1:1", 1],
+  ["4:3", 4 / 3],
+  ["3:4", 3 / 4],
+  ["21:9", 21 / 9],
+];
+
+const RESOLUTION_PIXELS = {
+  "360p": 360,
+  "480p": 480,
+  "540p": 540,
+  "720p": 720,
+  "768p": 768,
+  "1080p": 1080,
+  "2k": 1440,
+  "4k": 2160,
+};
+
+export function openAIErrorResponse(
+  status,
+  message,
+  { type = "invalid_request_error", code = "invalid_request", param = null, headers = {} } = {}
+) {
+  return new Response(
+    JSON.stringify({
+      error: {
+        message: String(message || "Request failed"),
+        type,
+        param,
+        code,
+      },
+    }),
+    {
+      status,
+      headers: {
+        "content-type": "application/json",
+        ...headers,
+      },
+    }
+  );
+}
+
+export function buildXiaoYunQueModelsConfig() {
+  const models = {};
+  for (const m of STATIC_VIDEO_MODELS) {
+    const inputs = ["text", "image"];
+    if (m.reference_limits?.video > 0) inputs.push("video");
+    if (m.reference_limits?.audio > 0) inputs.push("audio");
+    models[m.key] = {
+      name: m.name || m.key,
+      limit: { context: 0, output: 0 },
+      tool_call: false,
+      reasoning: false,
+      attachment: true,
+      modalities: {
+        input: inputs,
+        output: ["video"],
+      },
+    };
+  }
+  return models;
+}
+
+export function parseOpenAISizeToVendor(rawSize) {
+  const s = String(rawSize || "").trim().toLowerCase();
+  if (!s) return {};
+  if (/^\d+:\d+$/.test(s) || s === "adaptive") {
+    return { aspect_ratio: s };
+  }
+  if (/^(480p|720p|1080p|4k|2k|540p|360p|768p)$/.test(s)) {
+    return { resolution: s };
+  }
+  const m = s.match(/^(\d+)\s*[x×*]\s*(\d+)$/);
+  if (!m) return {};
+  const w = Number(m[1]);
+  const h = Number(m[2]);
+  if (!w || !h) return {};
+
+  const ratioVal = w / h;
+  let aspect_ratio = "16:9";
+  let bestDiff = Infinity;
+  for (const [label, target] of ASPECT_RATIO_CANDIDATES) {
+    const diff = Math.abs(ratioVal - target);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      aspect_ratio = label;
+    }
+  }
+
+  const shortSide = Math.min(w, h);
+  const longSide = Math.max(w, h);
+  let resolution = "480p";
+  if (longSide >= 3200 || shortSide >= 1800) resolution = "4k";
+  else if (shortSide >= 1300) resolution = "2k";
+  else if (shortSide >= 900) resolution = "1080p";
+  else if (shortSide >= 640) resolution = "720p";
+  else if (shortSide >= 400) resolution = "480p";
+  else resolution = "360p";
+
+  return { aspect_ratio, resolution };
+}
+
+function snapResolutionForModel(inferredRes, schema) {
+  if (!inferredRes) return undefined;
+  if (!schema) return inferredRes;
+  if (schema.has_resolution_dimension === false) return undefined;
+  const allowed = Array.isArray(schema.allowed_resolutions) && schema.allowed_resolutions.length
+    ? schema.allowed_resolutions
+    : Array.isArray(schema.resolutions) && schema.resolutions.length
+    ? schema.resolutions
+    : null;
+  if (!allowed || allowed.length === 0) return inferredRes;
+  const exact = allowed.find((r) => String(r).toLowerCase() === inferredRes.toLowerCase());
+  if (exact) return exact;
+  const targetPx = RESOLUTION_PIXELS[inferredRes.toLowerCase()] ?? 720;
+  let best = allowed[0];
+  let bestDist = Infinity;
+  for (const opt of allowed) {
+    const px = RESOLUTION_PIXELS[String(opt).toLowerCase()] ?? 720;
+    const dist = Math.abs(px - targetPx);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = opt;
+    }
+  }
+  return best;
+}
+
+function normalizeStringOrArray(v) {
+  if (v === undefined || v === null) return undefined;
+  if (Array.isArray(v)) return v;
+  if (typeof v === "string" && v.trim()) return [v.trim()];
+  return undefined;
+}
+
+export function mapXiaoYunQueRequestArgs(body = {}, defaultModel = "Seedance_2.5") {
+  const model = body?.model !== undefined && body?.model !== null && String(body.model).trim() !== ""
+    ? String(body.model).trim()
+    : defaultModel;
+  const schema = findStaticModel(model);
+
+  let duration;
+  if (body?.duration !== undefined && body?.duration !== null && body?.duration !== "") {
+    duration = Number(body.duration);
+  } else if (body?.seconds !== undefined && body?.seconds !== null && String(body.seconds).trim() !== "") {
+    duration = Number(body.seconds);
+  }
+
+  const sizeParsed = body?.size ? parseOpenAISizeToVendor(body.size) : {};
+  const resolution =
+    body?.resolution !== undefined && body?.resolution !== null && String(body.resolution).trim() !== ""
+      ? String(body.resolution).trim()
+      : snapResolutionForModel(sizeParsed.resolution, schema);
+
+  let aspect_ratio;
+  if (body?.aspect_ratio !== undefined && body?.aspect_ratio !== null && String(body.aspect_ratio).trim() !== "") {
+    aspect_ratio = String(body.aspect_ratio).trim();
+  } else if (sizeParsed.aspect_ratio) {
+    if (!schema?.ratios || schema.ratios.includes(sizeParsed.aspect_ratio)) {
+      aspect_ratio = sizeParsed.aspect_ratio;
+    }
+  }
+
+  let first_frame = body?.first_frame ?? undefined;
+  const last_frame = body?.last_frame ?? undefined;
+  let reference_images = normalizeStringOrArray(body?.reference_images);
+
+  const inputRef = body?.input_reference;
+  if (!first_frame && inputRef) {
+    const supportsFirstFrame = schema ? Boolean(schema.first_last_frame_support?.first_frame) : true;
+    if (supportsFirstFrame) {
+      first_frame = inputRef;
+    } else if (!reference_images || reference_images.length === 0) {
+      reference_images = [inputRef];
+    }
+  }
+
+  return {
+    prompt: body?.prompt ?? "",
+    model,
+    ...(duration !== undefined ? { duration } : {}),
+    ...(resolution !== undefined ? { resolution } : {}),
+    ...(aspect_ratio !== undefined ? { aspect_ratio } : {}),
+    ...(body?.mode !== undefined ? { mode: body.mode } : {}),
+    ...(body?.audio !== undefined ? { audio: body.audio } : {}),
+    ...(body?.seed !== undefined ? { seed: body.seed } : {}),
+    ...(body?.output_format !== undefined ? { output_format: body.output_format } : {}),
+    ...(body?.draft_task_id !== undefined ? { draft_task_id: body.draft_task_id } : {}),
+    ...(body?.ref_video_seconds !== undefined ? { ref_video_seconds: body.ref_video_seconds } : {}),
+    ...(first_frame !== undefined ? { first_frame } : {}),
+    ...(last_frame !== undefined ? { last_frame } : {}),
+    ...(reference_images !== undefined ? { reference_images } : {}),
+    ...(body?.reference_videos !== undefined ? { reference_videos: normalizeStringOrArray(body.reference_videos) } : {}),
+    ...(body?.reference_audios !== undefined ? { reference_audios: normalizeStringOrArray(body.reference_audios) } : {}),
+  };
+}
+
+const INSUFFICIENT_CREDIT_CODES = new Set(["16001", "16002", "16008", "16009"]);
+
+export function mapXiaoYunQueErrorToOpenAI(err, redactFn) {
+  const redact = typeof redactFn === "function" ? redactFn : (s) => String(s || "");
+  const rawMessage = redact(err?.message || String(err || "Unknown error"));
+  const ret = err?.ret !== undefined && err?.ret !== null ? String(err.ret) : "";
+
+  if (err?.isLoginError) {
+    return openAIErrorResponse(401, rawMessage, {
+      type: "authentication_error",
+      code: "authentication_error",
+      headers: { "X-Magpie-Sign-In": "expired" },
+    });
+  }
+  if (err?.isAntiBot) {
+    return openAIErrorResponse(403, rawMessage, {
+      type: "permission_error",
+      code: "antibot_verification_required",
+      headers: { "X-Magpie-Sign-In": "kept" },
+    });
+  }
+  if (isTaskNotFoundError(err)) {
+    return openAIErrorResponse(404, rawMessage, {
+      type: "invalid_request_error",
+      code: ret ? `ret_${ret}` : "video_not_found",
+      headers: { "X-Magpie-Sign-In": "kept" },
+    });
+  }
+  if (
+    err?.status === 402 ||
+    INSUFFICIENT_CREDIT_CODES.has(ret) ||
+    /credit|balance|insufficient|积分不足|余额不足|点数不足/i.test(rawMessage)
+  ) {
+    return openAIErrorResponse(402, rawMessage, {
+      type: "insufficient_quota",
+      code: ret ? `insufficient_credits_${ret}` : "insufficient_credits",
+      headers: { "X-Magpie-Sign-In": "kept" },
+    });
+  }
+  if (
+    /audit|safety|moderation|nsfw|sensitive|risk|policy|审核|违规|敏感|违禁/i.test(rawMessage)
+  ) {
+    return openAIErrorResponse(422, rawMessage, {
+      type: "invalid_request_error",
+      code: ret ? `content_audit_${ret}` : "content_policy_violation",
+      headers: { "X-Magpie-Sign-In": "kept" },
+    });
+  }
+  if (
+    err?.name !== "XiaoYunQueApiError" ||
+    /^(?:Invalid|Missing|Mode|Too many|Total reference|Unsupported|Combined reference|Parameter)/i.test(rawMessage) ||
+    err?.status === 400
+  ) {
+    return openAIErrorResponse(400, rawMessage, {
+      type: "invalid_request_error",
+      code: ret ? `ret_${ret}` : "invalid_request",
+      headers: { "X-Magpie-Sign-In": "kept" },
+    });
+  }
+  const status = Number(err?.status) >= 400 ? Number(err.status) : 502;
+  return openAIErrorResponse(status, rawMessage, {
+    type: "api_error",
+    code: ret ? `ret_${ret}` : "upstream_error",
+    headers: { "X-Magpie-Sign-In": "kept" },
+  });
+}
+
+function mapTaskResultToOpenAIVideo(task, fallbackId, model) {
+  let status = "queued";
+  let progress = 0;
+
+  if (task.status === "completed") {
+    status = "completed";
+    progress = 100;
+  } else if (task.status === "failed" || task.status === "canceled") {
+    status = "failed";
+    progress = 0;
+  } else if (task.status === "running") {
+    status = "in_progress";
+    if (typeof task.predict_duration_ms === "number" && task.predict_duration_ms > 0 && typeof task.eta_seconds === "number") {
+      const totalSec = task.predict_duration_ms / 1000;
+      const doneSec = Math.max(0, totalSec - task.eta_seconds);
+      progress = Math.max(15, Math.min(95, Math.round((doneSec / totalSec) * 100)));
+    } else {
+      progress = 50;
+    }
+  } else {
+    status = "queued";
+    progress = task.predict_duration_ms ? 10 : 0;
+  }
+
+  const out = {
+    id: task.task_id || fallbackId,
+    object: "video",
+    status,
+    progress,
+    model,
+    created_at: Math.floor(Date.now() / 1000),
+  };
+
+  if (status === "failed") {
+    const code = task.fail_reason?.code !== null && task.fail_reason?.code !== undefined
+      ? String(task.fail_reason.code)
+      : task.status === "canceled"
+      ? "task_canceled"
+      : "video_generation_failed";
+    const message =
+      task.fail_reason?.message ||
+      (task.status === "canceled" ? "Video generation task was canceled." : `Video generation failed (code: ${code}).`);
+    out.error = { message, code };
+  }
+  if (Array.isArray(task.videos) && task.videos[0]?.video_url) {
+    out.url = task.videos[0].video_url;
+    out.videos = task.videos;
+  }
+  return out;
+}
+
+export function createXiaoYunQueOpenAIFetch({
+  getClient,
+  getSlot = null,
+  pool = null,
+  slot = null,
+  downloadFetch = fetch,
+} = {}) {
+  const taskModels = new Map();
+  const rememberTaskModel = (id, model) => {
+    if (!id || !model) return;
+    if (taskModels.size >= 500) {
+      const oldest = taskModels.keys().next().value;
+      if (oldest) taskModels.delete(oldest);
+    }
+    taskModels.set(String(id), String(model));
+  };
+
+  return async function xiaoYunQueOpenAIFetch(input, init = {}) {
+    const reqUrl = typeof input === "string" ? input : input?.url || String(input);
+    const method = String(init?.method || (input && typeof input === "object" && input.method) || "GET").toUpperCase();
+    const pathname = new URL(reqUrl).pathname.replace(/\/+$/, "");
+
+    if (/\/(?:chat\/completions|responses|messages)$/.test(pathname)) {
+      let modelHint = "xiaoyunque video model";
+      if (init?.body) {
+        try {
+          const parsed = JSON.parse(typeof init.body === "string" ? init.body : Buffer.from(init.body).toString("utf8"));
+          if (parsed?.model) modelHint = String(parsed.model);
+        } catch {}
+      }
+      return openAIErrorResponse(
+        400,
+        `Model "${modelHint}" is a video generation model and does not support ${pathname.split("/").slice(-2).join("/")}. Use POST /v1/videos instead.`,
+        { type: "invalid_request_error", param: "model", code: "unsupported_endpoint" }
+      );
+    }
+
+    let client;
+    try {
+      client = await getClient();
+    } catch (err) {
+      return mapXiaoYunQueErrorToOpenAI(err);
+    }
+
+    if (method === "POST" && /\/videos$/.test(pathname)) {
+      let body = {};
+      if (init?.body !== undefined) {
+        try {
+          const raw = typeof init.body === "string" ? init.body : Buffer.from(init.body).toString("utf8");
+          body = JSON.parse(raw);
+        } catch {
+          return openAIErrorResponse(400, "Invalid JSON body for video generation request.", { code: "invalid_json" });
+        }
+      }
+
+      try {
+        const activeSlot = typeof getSlot === "function" ? await getSlot() : slot;
+        const mappedArgs = mapXiaoYunQueRequestArgs(body, client.defaultModel);
+        const created = await createVideoHelper(client, mappedArgs, {
+          pool,
+          slot: activeSlot,
+          liveModelCheck: true,
+          signal: init?.signal,
+        });
+        rememberTaskModel(created.task_id, created.model);
+        if (created.run_id) rememberTaskModel(created.run_id, created.model);
+        return new Response(
+          JSON.stringify({
+            id: created.task_id,
+            object: "video",
+            status: "queued",
+            progress: 0,
+            model: created.model,
+            created_at: Math.floor(Date.now() / 1000),
+            ...(created.params_sent?.duration_sec !== undefined ? { seconds: String(created.params_sent.duration_sec) } : {}),
+            ...(body?.size ? { size: String(body.size) } : {}),
+            ...(created.estimated_credits !== undefined ? { estimated_credits: created.estimated_credits } : {}),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      } catch (err) {
+        return mapXiaoYunQueErrorToOpenAI(err, (s) => client.redact(s));
+      }
+    }
+
+    const contentMatch = pathname.match(/\/videos\/([^/]+)\/content$/);
+    if (method === "GET" && contentMatch) {
+      const id = decodeURIComponent(contentMatch[1]);
+      try {
+        const task = await getTaskHelper(client, { task_id: id }, init?.signal);
+        if (task.status === "failed" || task.status === "canceled") {
+          const code = task.fail_reason?.code ?? null;
+          const msg =
+            task.fail_reason?.message ||
+            (task.status === "canceled" ? "Video task was canceled." : "Video generation failed.");
+          return openAIErrorResponse(422, code !== null ? `[code ${code}] ${msg}` : msg, {
+            type: "api_error",
+            code: code !== null ? `video_failed_${code}` : "video_generation_failed",
+          });
+        }
+        if (task.status !== "completed") {
+          return openAIErrorResponse(409, `Video task "${id}" is not completed yet (status: ${task.status}).`, {
+            type: "invalid_request_error",
+            code: "video_not_ready",
+          });
+        }
+        const videoUrl = task.videos?.[0]?.video_url || task.videos?.[0]?.preview_url;
+        if (!videoUrl) {
+          return openAIErrorResponse(502, `Completed XiaoYunQue task "${id}" did not contain a downloadable video URL.`, {
+            type: "api_error",
+            code: "missing_video_url",
+          });
+        }
+        const mediaRes = await downloadFetch(videoUrl, { method: "GET", signal: init?.signal });
+        if (!mediaRes.ok) {
+          const txt = await mediaRes.text().catch(() => "");
+          return openAIErrorResponse(
+            mediaRes.status >= 400 ? mediaRes.status : 502,
+            client.redact(txt || `Failed to download video from upstream (HTTP ${mediaRes.status})`),
+            { type: "api_error", code: "video_download_failed" }
+          );
+        }
+        const outHeaders = new Headers();
+        outHeaders.set("content-type", mediaRes.headers.get("content-type") || "video/mp4");
+        const cl = mediaRes.headers.get("content-length");
+        if (cl) outHeaders.set("content-length", cl);
+        return new Response(mediaRes.body, { status: 200, headers: outHeaders });
+      } catch (err) {
+        return mapXiaoYunQueErrorToOpenAI(err, (s) => client.redact(s));
+      }
+    }
+
+    const getMatch = pathname.match(/\/videos\/([^/]+)$/);
+    if (method === "GET" && getMatch) {
+      const id = decodeURIComponent(getMatch[1]);
+      try {
+        const task = await getTaskHelper(client, { task_id: id }, init?.signal);
+        const memModel = taskModels.get(id) || taskModels.get(task.task_id) || "";
+        const persistedModel =
+          (pool?.getTaskBinding?.(id) ?? pool?.getTaskBinding?.(task.task_id))?.model || "";
+        const upstreamKnownModel = task.model ? findStaticModel(task.model)?.key || "" : "";
+        const model =
+          memModel ||
+          persistedModel ||
+          upstreamKnownModel ||
+          client.defaultModel ||
+          "Seedance_2.5";
+        return new Response(JSON.stringify(mapTaskResultToOpenAIVideo(task, id, model)), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      } catch (err) {
+        return mapXiaoYunQueErrorToOpenAI(err, (s) => client.redact(s));
+      }
+    }
+
+    return openAIErrorResponse(404, `Unsupported endpoint: ${method} ${pathname}`, {
+      type: "invalid_request_error",
+      code: "unsupported_endpoint",
+    });
+  };
+}

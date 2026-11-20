@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const MAX_REMEMBERED_TASKS = 2000;
 
@@ -119,21 +119,111 @@ export class MagpieAccountPool {
 
     this._slotClients = new Map(); // slot -> { fingerprint, client }
     this._legacyClient = null;
-    this._taskSlotMap = new Map(); // taskId -> slot
+    this._taskBindings = new Map(); // taskId -> { slot?, model?, updatedAt }
+    this._bindingsLoadedDir = null;
   }
 
-  rememberTask(taskId, slot) {
-    if (!taskId || !slot) return;
-    const key = String(taskId);
-    if (this._taskSlotMap.has(key)) {
-      this._taskSlotMap.delete(key);
-    } else if (this._taskSlotMap.size >= MAX_REMEMBERED_TASKS) {
-      const oldest = this._taskSlotMap.keys().next().value;
-      if (oldest !== undefined) {
-        this._taskSlotMap.delete(oldest);
+  _resolveBindingPath(runtimeDir) {
+    const dataDir = resolveDataDir(runtimeDir || this.defaultDir);
+    if (!dataDir) return null;
+    return join(dataDir, `${this.providerId}-task-bindings.json`);
+  }
+
+  _hydrateBindingsFromDisk(runtimeDir) {
+    const filePath = this._resolveBindingPath(runtimeDir);
+    if (!filePath || !existsSync(filePath)) return filePath;
+    const raw = readJsonSafe(filePath);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return filePath;
+    for (const [k, v] of Object.entries(raw)) {
+      if (!v || typeof v !== "object") continue;
+      if (!this._taskBindings.has(k)) {
+        this._taskBindings.set(k, {
+          ...(v.slot ? { slot: String(v.slot) } : {}),
+          ...(v.model ? { model: String(v.model) } : {}),
+          ...(v.updatedAt ? { updatedAt: Number(v.updatedAt) } : {}),
+        });
       }
     }
-    this._taskSlotMap.set(key, slot);
+    while (this._taskBindings.size > MAX_REMEMBERED_TASKS) {
+      const oldest = this._taskBindings.keys().next().value;
+      if (oldest === undefined) break;
+      this._taskBindings.delete(oldest);
+    }
+    this._bindingsLoadedDir = filePath;
+    return filePath;
+  }
+
+  _persistBindingsToDisk(runtimeDir) {
+    const filePath = this._resolveBindingPath(runtimeDir);
+    if (!filePath) return;
+    try {
+      mkdirSync(dirname(filePath), { recursive: true });
+      const diskObj = readJsonSafe(filePath);
+      const merged = new Map();
+      if (diskObj && typeof diskObj === "object" && !Array.isArray(diskObj)) {
+        for (const [k, v] of Object.entries(diskObj)) {
+          if (v && typeof v === "object") merged.set(k, v);
+        }
+      }
+      for (const [k, v] of this._taskBindings.entries()) {
+        const prev = merged.get(k);
+        merged.delete(k);
+        merged.set(k, { ...(prev || {}), ...v });
+      }
+      while (merged.size > MAX_REMEMBERED_TASKS) {
+        const oldest = merged.keys().next().value;
+        if (oldest === undefined) break;
+        merged.delete(oldest);
+      }
+      const out = Object.fromEntries(merged.entries());
+      const tmpPath = `${filePath}.${process.pid}.tmp`;
+      writeFileSync(tmpPath, JSON.stringify(out, null, 2) + "\n", { mode: 0o600 });
+      renameSync(tmpPath, filePath);
+    } catch {
+      // Best-effort persistence; do not fail task creation on read-only FS
+    }
+  }
+
+  rememberTask(taskId, slotOrMeta, extra = null) {
+    if (!taskId) return;
+    const meta =
+      typeof slotOrMeta === "string"
+        ? { slot: slotOrMeta, ...(extra && typeof extra === "object" ? extra : {}) }
+        : slotOrMeta && typeof slotOrMeta === "object"
+        ? { ...slotOrMeta }
+        : {};
+    const runtimeDir = meta.directory || extra?.directory || undefined;
+    this._hydrateBindingsFromDisk(runtimeDir);
+    const key = String(taskId);
+    const prev = this._taskBindings.get(key) || {};
+    const next = {
+      ...prev,
+      ...(meta.slot ? { slot: String(meta.slot) } : {}),
+      ...(meta.model ? { model: String(meta.model) } : {}),
+      updatedAt: Date.now(),
+    };
+    if (!next.slot && !next.model) return;
+    if (this._taskBindings.has(key)) {
+      this._taskBindings.delete(key);
+    } else if (this._taskBindings.size >= MAX_REMEMBERED_TASKS) {
+      const oldest = this._taskBindings.keys().next().value;
+      if (oldest !== undefined) {
+        this._taskBindings.delete(oldest);
+      }
+    }
+    this._taskBindings.set(key, next);
+    this._persistBindingsToDisk(runtimeDir);
+  }
+
+  getTaskBinding(taskId, directory) {
+    if (!taskId) return null;
+    const key = String(taskId);
+    let found = this._taskBindings.get(key);
+    if (!found) {
+      this._hydrateBindingsFromDisk(directory);
+      found = this._taskBindings.get(key);
+    }
+    return found ? { ...found } : null;
   }
 
   listAccounts(runtimeDir) {
@@ -288,8 +378,9 @@ export class MagpieAccountPool {
     }
 
     // 2. Sticky slot bound to an in-flight taskId / runId
-    if (taskId && this._taskSlotMap.has(String(taskId))) {
-      const rememberedSlot = this._taskSlotMap.get(String(taskId));
+    const bound = taskId ? this.getTaskBinding(taskId, directory) : null;
+    if (bound?.slot) {
+      const rememberedSlot = bound.slot;
       if (rememberedSlot === "options") {
         return {
           client: this._getLegacy(),

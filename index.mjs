@@ -80,6 +80,13 @@ import {
   uploadMediaHelper,
   waitTaskHelper,
 } from "./src/tools.mjs";
+import {
+  buildXiaoYunQueModelsConfig,
+  createXiaoYunQueOpenAIFetch,
+  mapXiaoYunQueErrorToOpenAI,
+  mapXiaoYunQueRequestArgs,
+  parseOpenAISizeToVendor,
+} from "./src/openai-video.mjs";
 
 const PROVIDER_ID = "xiaoyunque";
 const PROVIDER_NAME = "小云雀 (XiaoYunQue)";
@@ -202,14 +209,71 @@ export const XiaoYunQuePlugin = async (_input, options = {}) => {
   return {
     async config(cfg) {
       cfg.provider = cfg.provider ?? {};
+      const was = cfg.provider[PROVIDER_ID] ?? {};
+      const base = String(options?.baseUrl || options?.skillBaseUrl || DEFAULT_SKILL_BASE_URL)
+        .trim()
+        .replace(/\/+$/, "");
       cfg.provider[PROVIDER_ID] = {
-        ...(cfg.provider[PROVIDER_ID] ?? {}),
+        npm: "@ai-sdk/openai-compatible",
+        api: `${base}/v1`,
+        ...was,
         name: PROVIDER_NAME,
+        models: {
+          ...buildXiaoYunQueModelsConfig(),
+          ...(was.models ?? {}),
+        },
       };
     },
 
     auth: {
       provider: PROVIDER_ID,
+      async loader(getAuth, _provider) {
+        const initial = await getAuth();
+        if (!initial) {
+          return {};
+        }
+        const initialClient = createClientFromSaved(options, initial);
+        if (!initialClient.hasCredentials()) {
+          return {};
+        }
+        const base = String(initialClient.baseUrl || DEFAULT_SKILL_BASE_URL)
+          .trim()
+          .replace(/\/+$/, "");
+        let cachedSig = JSON.stringify(initial);
+        let cachedClient = initialClient;
+        const getClient = async () => {
+          const latest = await getAuth();
+          if (!latest) {
+            throw new Error("XiaoYunQue account credentials are missing or signed out.");
+          }
+          const nextSig = JSON.stringify(latest);
+          if (nextSig !== cachedSig) {
+            cachedSig = nextSig;
+            cachedClient = createClientFromSaved(options, latest);
+          }
+          if (!cachedClient.hasCredentials()) {
+            throw new Error("XiaoYunQue credentials are missing or invalid.");
+          }
+          return cachedClient;
+        };
+        const getSlot = async () => {
+          const latest = await getAuth();
+          if (!latest) return null;
+          const accs = pool.listAccounts();
+          const hit =
+            accs.find(
+              (a) =>
+                a.entry?.key === latest.key &&
+                (a.entry?.metadata?.email ?? "") === (latest.metadata?.email ?? "")
+            ) ?? accs.find((a) => a.entry?.key && a.entry.key === latest.key);
+          return hit?.slot ?? null;
+        };
+        return {
+          apiKey: "magpie-xiaoyunque",
+          baseURL: `${base}/v1`,
+          fetch: createXiaoYunQueOpenAIFetch({ getClient, getSlot, pool }),
+        };
+      },
       methods: [
         {
           type: "api",
@@ -340,6 +404,11 @@ export const _internal = {
   STATIC_VIDEO_MODELS,
   VIP_LEVEL_NAMES,
   buildSchemaFromLiveModel,
+  buildXiaoYunQueModelsConfig,
+  createXiaoYunQueOpenAIFetch,
+  mapXiaoYunQueErrorToOpenAI,
+  mapXiaoYunQueRequestArgs,
+  parseOpenAISizeToVendor,
   findStaticModel,
   formatStaticModelForList,
   formatVipLevel,

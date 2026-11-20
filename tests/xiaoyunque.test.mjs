@@ -1724,7 +1724,7 @@ test("Access-Key backend: list_video_models, estimate_credits, upload_image, cre
   assert.match(akErr.message, /\[REDACTED\]/);
 });
 
-test("config and auth hooks: 0 models declared, Access-Key vs Cookie sign-in methods, usage hook safety, and createTools(singleClient) compatibility", async (t) => {
+test("config and auth hooks: declares 11 video models, auth.loader OpenAI adapter, Access-Key vs Cookie sign-in methods, usage hook safety, and createTools(singleClient) compatibility", async (t) => {
   const f = await startFakeXYQServer(t);
   const hooks = await XiaoYunQuePlugin(
     { directory: f.tempDir },
@@ -1735,11 +1735,26 @@ test("config and auth hooks: 0 models declared, Access-Key vs Cookie sign-in met
     }
   );
 
-  // 1. config hook declares provider display name and 0 models
+  // 1. config hook declares provider display name, npm, api, and all 11 video models with modalities
   const cfg = {};
   await hooks.config(cfg);
   assert.equal(cfg.provider.xiaoyunque.name, "小云雀 (XiaoYunQue)");
-  assert.equal(cfg.provider.xiaoyunque.models, undefined, "must not declare chat/video routing models");
+  assert.equal(cfg.provider.xiaoyunque.npm, "@ai-sdk/openai-compatible");
+  const modelKeys = Object.keys(cfg.provider.xiaoyunque.models);
+  assert.equal(modelKeys.length, 11);
+  assert.deepEqual(cfg.provider.xiaoyunque.models["Seedance_2.5"].modalities, {
+    input: ["text", "image", "video", "audio"],
+    output: ["video"],
+  });
+  assert.deepEqual(cfg.provider.xiaoyunque.models["happyhorse-1.1"].modalities, {
+    input: ["text", "image"],
+    output: ["video"],
+  });
+  assert.equal(cfg.provider.xiaoyunque.models["Seedance_2.5"].tool_call, false);
+  assert.deepEqual(await hooks.auth.loader(async () => undefined), {});
+  const loadedAk = await hooks.auth.loader(async () => ({ type: "api", key: f.state.validAccessKey }));
+  assert.equal(typeof loadedAk.fetch, "function");
+  assert.equal(loadedAk.baseURL, `${f.baseUrl}/v1`);
 
   // 2. auth hook methods: Access Key (method 0) and Cookie/Session JSON (method 1), no authorize
   assert.equal(hooks.auth.provider, "xiaoyunque");
@@ -2185,6 +2200,377 @@ test("model schema audit completions: Seedance_2.5_draft edit rejection, Seedanc
   assert.equal(estWanRef.pricing_policy, "output_plus_reference");
   assert.equal(estWanRef.per_second, 14);
   assert.equal(estWanRef.total, 14 * (10 + 5));
+});
+
+test("auth.loader OpenAI videos adapter: data URL upload on same account, size/seconds/extra mapping, polling, MP4 content, errors, and chat/responses 400 guard", async (t) => {
+  const f = await startFakeXYQServer(t);
+  const expectedSampleMp4 = Buffer.from([
+    0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
+    0x6d, 0x70, 0x34, 0x32, 0x00, 0x00, 0x00, 0x00,
+    0x6d, 0x70, 0x34, 0x32, 0x69, 0x73, 0x6f, 0x6d,
+  ]);
+  const pngDataUrl =
+    "data:image/png;base64," +
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 1]).toString("base64");
+
+  const capturedBodies = [];
+  f.state.customHandler = async (req, sendJson) => {
+    if (req.pathname === "/api/biz/v1/skill/submit_run") {
+      capturedBodies.push({ auth: req.headers.authorization, body: req.body });
+      if (req.body?.video_part_tool_param?.prompt === "__CREDITS__") {
+        sendJson(200, { ret: "16001", errmsg: "积分不足" });
+        return true;
+      }
+      if (req.body?.video_part_tool_param?.prompt === "__EXPIRED__") {
+        sendJson(200, { ret: "1015", errmsg: "check login failed" });
+        return true;
+      }
+      if (req.body?.video_part_tool_param?.prompt === "__ANTIBOT__") {
+        sendJson(200, { ret: "16014", errmsg: "shark captcha required" });
+        return true;
+      }
+    }
+    if (req.pathname === "/api/biz/v1/skill/get_thread") {
+      const rid = String(req.body?.run_id || "");
+      if (rid === "run_running") {
+        sendJson(200, {
+          ret: "0",
+          data: {
+            run_list: [
+              {
+                thread_id: "thr_1",
+                run_id: "run_running",
+                state: 2,
+                entry_list: [
+                  {
+                    content: [
+                      {
+                        sub_type: "biz/x_data_predict_info",
+                        data: JSON.stringify({ predict_duration: 100000, generate_start_time: FIXED_NOW_MS - 60000 }),
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        });
+        return true;
+      }
+      if (rid === "run_done") {
+        sendJson(200, {
+          ret: "0",
+          data: {
+            run_list: [
+              {
+                thread_id: "thr_1",
+                run_id: "run_done",
+                state: 3,
+                entry_list: [
+                  {
+                    content: [
+                      {
+                        sub_type: "biz/x_data_video",
+                        data: JSON.stringify({ download_url: `${f.baseUrl}/public/sample.mp4` }),
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        });
+        return true;
+      }
+      if (rid === "run_failed") {
+        sendJson(200, {
+          ret: "0",
+          data: {
+            run_list: [
+              {
+                thread_id: "thr_1",
+                run_id: "run_failed",
+                state: 4,
+                fail_reason: { code: "14005", message: "ImageLabCVRiskHit: 安全审核未通过" },
+              },
+            ],
+          },
+        });
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const hooks = await XiaoYunQuePlugin(
+    { directory: f.tempDir },
+    { baseUrl: f.baseUrl, skillBaseUrl: f.baseUrl, now: FIXED_NOW_MS }
+  );
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: f.state.validAccessKey }));
+
+  // 1. Rejects chat & responses immediately with 400 without hitting upstream
+  const reqCountBeforeGuard = f.state.requests.length;
+  const chatBad = await loaded.fetch(`${loaded.baseURL}/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "Seedance_2.5", messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(chatBad.status, 400);
+  assert.equal((await chatBad.json()).error.code, "unsupported_endpoint");
+  const respBad = await loaded.fetch(`${loaded.baseURL}/responses`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "Seedance_2.5", input: "hi" }),
+  });
+  assert.equal(respBad.status, 400);
+  assert.equal(f.state.requests.length, reqCountBeforeGuard);
+
+  // 2. Creates video with data URL input_reference + size + seconds + overriding extras
+  const createRes = await loaded.fetch(`${loaded.baseURL}/videos`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "Seedance_2.5",
+      prompt: "Ocean waves at dusk",
+      seconds: "6",
+      size: "1280x720",
+      resolution: "1080p",
+      aspect_ratio: "9:16",
+      audio: false,
+      seed: 42,
+      input_reference: pngDataUrl,
+      last_frame: pngDataUrl,
+    }),
+  });
+  assert.equal(createRes.status, 200);
+  const created = await createRes.json();
+  assert.equal(created.object, "video");
+  assert.equal(created.status, "queued");
+  assert.equal(created.model, "Seedance_2.5");
+
+  const uploadReqs = f.state.requests.filter((r) => r.pathname === "/api/biz/v1/skill/upload_file");
+  assert.equal(uploadReqs.length, 2);
+  assert.equal(uploadReqs[0].headers.authorization, `Bearer ${f.state.validAccessKey}`);
+
+  const sentParam = capturedBodies[0].body.video_part_tool_param;
+  assert.equal(sentParam.duration_sec, 6);
+  assert.equal(sentParam.resolution, "1080p");
+  assert.equal(sentParam.ratio, "9:16");
+  assert.equal(sentParam.seed, 42);
+  assert.match(sentParam.prompt, /静音/);
+  assert.equal(sentParam.images.length, 2);
+
+  // 3. Extra vendor fields: draft_task_id upgrade
+  const draftUpgradeRes = await loaded.fetch(`${loaded.baseURL}/videos`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "Seedance_2.5_draft",
+      prompt: "",
+      draft_task_id: "render_999",
+    }),
+  });
+  assert.equal(draftUpgradeRes.status, 200);
+  assert.equal(capturedBodies[1].body.video_part_tool_param.draft_task_id, "render_999");
+  assert.equal(capturedBodies[1].body.video_part_tool_param.draft, false);
+
+  // 4. Polling status/progress & /content MP4 streaming
+  const running = await (await loaded.fetch(`${loaded.baseURL}/videos/thr_1:run_running`, { method: "GET" })).json();
+  assert.equal(running.status, "in_progress");
+  assert.equal(running.progress, 60);
+
+  const failed = await (await loaded.fetch(`${loaded.baseURL}/videos/thr_1:run_failed`, { method: "GET" })).json();
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.error.code, "14005");
+  assert.match(failed.error.message, /ImageLabCVRiskHit/);
+
+  const done = await (await loaded.fetch(`${loaded.baseURL}/videos/thr_1:run_done`, { method: "GET" })).json();
+  assert.equal(done.status, "completed");
+  assert.equal(done.progress, 100);
+
+  const contentNotReady = await loaded.fetch(`${loaded.baseURL}/videos/thr_1:run_running/content`, { method: "GET" });
+  assert.equal(contentNotReady.status, 409);
+
+  const contentFailed = await loaded.fetch(`${loaded.baseURL}/videos/thr_1:run_failed/content`, { method: "GET" });
+  assert.equal(contentFailed.status, 422);
+  assert.match((await contentFailed.json()).error.message, /14005/);
+
+  const contentOk = await loaded.fetch(`${loaded.baseURL}/videos/thr_1:run_done/content`, { method: "GET" });
+  assert.equal(contentOk.status, 200);
+  assert.equal(contentOk.headers.get("content-type"), "video/mp4");
+  assert.deepEqual(Buffer.from(await contentOk.arrayBuffer()), expectedSampleMp4);
+
+  // 5. OpenAI error translation (credits -> 402, expired -> 401 + header, antibot -> 403, validation -> 400)
+  const errCredits = await loaded.fetch(`${loaded.baseURL}/videos`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "Seedance_2.5", prompt: "__CREDITS__" }),
+  });
+  assert.equal(errCredits.status, 402);
+  assert.equal((await errCredits.json()).error.type, "insufficient_quota");
+
+  // 16008 and 16009 (insufficient credits codes from billing doc) also map to 402
+  const err16008 = _internal.mapXiaoYunQueErrorToOpenAI(
+    new _internal.XiaoYunQueApiError({ ret: "16008", errmsg: "quota exhausted", authMode: "access_key" })
+  );
+  assert.equal(err16008.status, 402);
+  assert.equal((await err16008.json()).error.type, "insufficient_quota");
+  const err16009 = _internal.mapXiaoYunQueErrorToOpenAI(
+    new _internal.XiaoYunQueApiError({ ret: "16009", errmsg: "balance low", authMode: "access_key" })
+  );
+  assert.equal(err16009.status, 402);
+  assert.equal((await err16009.json()).error.code, "insufficient_credits_16009");
+
+  const errExpired = await loaded.fetch(`${loaded.baseURL}/videos`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "Seedance_2.5", prompt: "__EXPIRED__" }),
+  });
+  assert.equal(errExpired.status, 401);
+  assert.equal(errExpired.headers.get("x-magpie-sign-in"), "expired");
+  assert.equal((await errExpired.json()).error.type, "authentication_error");
+
+  const errAnti = await loaded.fetch(`${loaded.baseURL}/videos`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "Seedance_2.5", prompt: "__ANTIBOT__" }),
+  });
+  assert.equal(errAnti.status, 403);
+  assert.equal(errAnti.headers.get("x-magpie-sign-in"), "kept");
+
+  const errValidation = await loaded.fetch(`${loaded.baseURL}/videos`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "happyhorse-1.1", prompt: "bad seed", seed: 7 }),
+  });
+  assert.equal(errValidation.status, 400);
+  assert.match((await errValidation.json()).error.message, /does not support 'seed'/);
+});
+
+test("auth.loader OpenAI GET /videos/{id} across restart: prefers local memory/persisted binding over upstream, whitelists upstream known models, and ignores unknown upstream models", async (t) => {
+  const f = await startFakeXYQServer(t);
+  await writeFile(
+    join(f.tempDir, "plugin-auth.json"),
+    JSON.stringify({ xiaoyunque: { type: "api", key: f.state.validAccessKey, metadata: { email: "主号" } } }),
+    "utf8"
+  );
+
+  let persistedTaskId = "";
+  f.state.customHandler = async (req, sendJson) => {
+    if (req.pathname === "/api/biz/v1/skill/get_thread") {
+      const rid = String(req.body?.run_id || "");
+      if (persistedTaskId && rid === persistedTaskId.split(":")[1]) {
+        // Upstream agent run echoes an internal chat LLM model; persisted binding must win
+        sendJson(200, {
+          ret: "0",
+          data: {
+            run_list: [
+              {
+                thread_id: String(req.body?.thread_id || "thr_p"),
+                run_id: rid,
+                model: "doubao-agent-chat-llm",
+                state: 2,
+                entry_list: [],
+              },
+            ],
+          },
+        });
+        return true;
+      }
+      if (rid === "run_with_known_upstream_model") {
+        sendJson(200, {
+          ret: "0",
+          data: {
+            run_list: [
+              {
+                thread_id: "thr_u",
+                run_id: "run_with_known_upstream_model",
+                model_key: "happyhorse-1.1",
+                state: 3,
+                entry_list: [],
+              },
+            ],
+          },
+        });
+        return true;
+      }
+      if (rid === "run_with_unknown_llm_model") {
+        sendJson(200, {
+          ret: "0",
+          data: {
+            run_list: [
+              {
+                thread_id: "thr_x",
+                run_id: "run_with_unknown_llm_model",
+                model: "internal-chat-llm-v2",
+                state: 2,
+                entry_list: [],
+              },
+            ],
+          },
+        });
+        return true;
+      }
+      sendJson(200, {
+        ret: "0",
+        data: {
+          run_list: [
+            {
+              thread_id: String(req.body?.thread_id || "thr_p"),
+              run_id: rid,
+              state: 2,
+              entry_list: [],
+            },
+          ],
+        },
+      });
+      return true;
+    }
+    return false;
+  };
+
+  // First plugin instance creates a non-default model task ("wan3.0")
+  const hooks1 = await XiaoYunQuePlugin(
+    { directory: f.tempDir },
+    { baseUrl: f.baseUrl, skillBaseUrl: f.baseUrl, now: FIXED_NOW_MS }
+  );
+  const loaded1 = await hooks1.auth.loader(async () => ({
+    type: "api",
+    key: f.state.validAccessKey,
+    metadata: { email: "主号" },
+  }));
+  const createdRes = await loaded1.fetch(`${loaded1.baseURL}/videos`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "wan3.0", prompt: "Bamboo forest", seconds: 5 }),
+  });
+  assert.equal(createdRes.status, 200);
+  const created = await createdRes.json();
+  assert.equal(created.model, "wan3.0");
+  persistedTaskId = created.id;
+
+  // Simulate plugin restart: fresh plugin instance with empty in-memory maps
+  const hooks2 = await XiaoYunQuePlugin(
+    { directory: f.tempDir },
+    { baseUrl: f.baseUrl, skillBaseUrl: f.baseUrl, now: FIXED_NOW_MS }
+  );
+  const loaded2 = await hooks2.auth.loader(async () => ({
+    type: "api",
+    key: f.state.validAccessKey,
+    metadata: { email: "主号" },
+  }));
+
+  // 1) Reads persisted model ("wan3.0") even when upstream echoes a non-video model name
+  const polledPersisted = await (await loaded2.fetch(`${loaded2.baseURL}/videos/${created.id}`, { method: "GET" })).json();
+  assert.equal(polledPersisted.model, "wan3.0");
+
+  // 2) When not locally recorded, accepts a whitelisted upstream video model ("happyhorse-1.1")
+  const polledUpstream = await (await loaded2.fetch(`${loaded2.baseURL}/videos/thr_u:run_with_known_upstream_model`, { method: "GET" })).json();
+  assert.equal(polledUpstream.model, "happyhorse-1.1");
+
+  // 3) When not locally recorded and upstream returns an unrecognized/chat model name, ignores it and falls back to default
+  const polledUnknownUpstream = await (await loaded2.fetch(`${loaded2.baseURL}/videos/thr_x:run_with_unknown_llm_model`, { method: "GET" })).json();
+  assert.equal(polledUnknownUpstream.model, "Seedance_2.5");
 });
 
 

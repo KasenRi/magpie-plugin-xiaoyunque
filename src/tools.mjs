@@ -622,10 +622,44 @@ export function normalizeRunToTaskResult(run, { thread_id, run_id, nowMs = Date.
     }
   }
 
+  // 5. Extract upstream model identifier if reported in run or content entries
+  let upstreamModel =
+    (typeof run?.model_key === "string" && run.model_key.trim()) ||
+    (typeof run?.model === "string" && run.model.trim()) ||
+    (typeof run?.video_part_tool_param?.model === "string" && run.video_part_tool_param.model.trim()) ||
+    "";
+  if (!upstreamModel) {
+    for (const { item } of contentItems) {
+      if (!item?.data) continue;
+      try {
+        const parsed = typeof item.data === "string" ? JSON.parse(item.data) : item.data;
+        if (!parsed || typeof parsed !== "object") continue;
+        let cand =
+          parsed.model_key ||
+          parsed.model ||
+          parsed.video?.model_key ||
+          parsed.video?.model ||
+          parsed.video_part_tool_param?.model ||
+          "";
+        if (!cand && item.sub_type === "biz/x_data_direct_tool_call_req" && parsed.param) {
+          const inner = typeof parsed.param === "string" ? JSON.parse(parsed.param) : parsed.param;
+          cand = inner?.model || inner?.model_key || "";
+        }
+        if (typeof cand === "string" && cand.trim()) {
+          upstreamModel = cand.trim();
+          break;
+        }
+      } catch {
+        // Ignore malformed content entry
+      }
+    }
+  }
+
   return omitUndefined({
     task_id: taskId,
     thread_id: effectiveThreadId,
     run_id: effectiveRunId,
+    ...(upstreamModel ? { model: upstreamModel } : {}),
     state: Number.isFinite(stateNum) ? stateNum : null,
     status,
     eta_seconds: etaSeconds,
@@ -1094,7 +1128,7 @@ async function querySingleAccountInfo(client, signal) {
   };
 }
 
-function isTaskNotFoundError(err) {
+export function isTaskNotFoundError(err) {
   if (!err || err.isLoginError || err.isAntiBot) return false;
   const ret = err.ret !== undefined && err.ret !== null ? String(err.ret) : "";
   if (ret === "16017" || ret === "16029" || ret === "14004" || err.status === 404) {
@@ -1104,6 +1138,260 @@ function isTaskNotFoundError(err) {
   return /Run not found for thread_id=|thread.*not.*found|run.*not.*found|owner.*mismatch|线程不存在|任务不存在|无权访问/i.test(
     msg
   );
+}
+
+export async function createVideoHelper(
+  client,
+  args = {},
+  { pool = null, slot = null, liveModelCheck = true, signal } = {}
+) {
+  const useAccessKey = client.isAccessKeyMode();
+
+  // If a custom model key is not in the static table, check the live model list before rejecting
+  let liveModelItem = null;
+  const requestedModel =
+    args.model !== undefined && args.model !== null && String(args.model).trim() !== ""
+      ? String(args.model).trim()
+      : client.defaultModel;
+  if (liveModelCheck && !args.draft_task_id && !findStaticModel(requestedModel) && client.hasCredentials()) {
+    try {
+      let liveRes;
+      if (useAccessKey) {
+        liveRes = await client.post(
+          "/api/biz/v1/skill/get_available_model_list",
+          {
+            scene: "web_turbo_video_generator",
+            source_model_key: "",
+          },
+          { signal }
+        );
+      } else {
+        const wsId = await client.ensureWorkspaceId(signal);
+        liveRes = await client.post(
+          "/api/biz/v1/agent/get_available_model_list",
+          {
+            scene: "web_turbo_video_generator",
+            source_model_key: "",
+            user_info: {
+              consumer_uid: "0",
+              workspace_id: wsId,
+              app_id: DEFAULT_APP_ID,
+            },
+          },
+          { signal }
+        );
+      }
+      const rawModels = liveRes?.config?.models ?? liveRes?.models ?? [];
+      liveModelItem =
+        rawModels.find(
+          (m) => m && String(m.key || m.id || "").toLowerCase() === requestedModel.toLowerCase()
+        ) ?? null;
+    } catch (err) {
+      if (err?.isLoginError || err?.isAntiBot) throw err;
+    }
+  }
+
+  const resolved = resolveAndValidateVideoParams(args, {
+    defaultModel: client.defaultModel,
+    requirePrompt: !args.draft_task_id,
+    liveModelItem,
+  });
+
+  let param;
+  const images = [];
+  const videos = [];
+  const audios = [];
+
+  if (resolved.isDraftUpgrade) {
+    param = resolved.param;
+  } else {
+    const imgUploadOpts = {
+      assetType: "2",
+      maxBytes: resolved.schema.max_image_bytes,
+      acceptedFormats: resolved.schema.accepted_image_formats,
+      modelKey: resolved.model,
+      signal,
+    };
+    if (resolved.mode === "first_last_frame") {
+      images.push(await resolveMediaAssetInput(client, resolved.first_frame, imgUploadOpts));
+      if (resolved.last_frame) {
+        images.push(await resolveMediaAssetInput(client, resolved.last_frame, imgUploadOpts));
+      }
+    } else {
+      for (const img of resolved.reference_images) {
+        images.push(await resolveMediaAssetInput(client, img, imgUploadOpts));
+      }
+      for (const vid of resolved.reference_videos) {
+        videos.push(await resolveMediaAssetInput(client, vid, { assetType: "1", signal }));
+      }
+      for (const aud of resolved.reference_audios) {
+        audios.push(await resolveMediaAssetInput(client, aud, { assetType: "4", signal }));
+      }
+    }
+
+    param = omitUndefined({
+      images,
+      videos,
+      audios,
+      prompt: resolved.prompt,
+      duration_sec: resolved.duration,
+      ratio: resolved.aspect_ratio,
+      resolution: resolved.resolution,
+      ...(useAccessKey ? {} : { language: "zh" }),
+      model: resolved.model,
+      seed: resolved.seed,
+      generate_type: resolved.generate_type,
+      task_type: resolved.task_type,
+      draft: resolved.draft,
+    });
+  }
+
+  let submitData;
+  if (useAccessKey) {
+    const toSkillAssets = (arr) =>
+      Array.isArray(arr) && arr.length > 0
+        ? arr.map((item) => ({
+            pippit_asset_id: String(item.pippit_asset_id ?? item.asset_id),
+          }))
+        : undefined;
+
+    const videoPartToolParam = resolved.isDraftUpgrade
+      ? omitUndefined({
+          prompt: resolved.param.prompt ?? "",
+          model: resolved.param.model,
+          draft: false,
+          draft_task_id: resolved.param.draft_task_id,
+        })
+      : omitUndefined({
+          images: toSkillAssets(images),
+          prompt: resolved.prompt,
+          duration_sec: resolved.duration,
+          ratio: resolved.aspect_ratio,
+          videos: toSkillAssets(videos),
+          audios: toSkillAssets(audios),
+          model: resolved.model,
+          resolution: resolved.resolution,
+          generate_type: resolved.generate_type,
+          task_type: resolved.task_type,
+          seed: resolved.seed,
+          draft: resolved.draft,
+        });
+
+    const skillBabiParam = {
+      edit_type: "instant_video",
+      enter_from: "skill",
+      scene_lv1: "ai_agent",
+      scene_lv2: "front_tool",
+      tab_name: "other",
+      tool_id: "instant_video",
+    };
+
+    const skillSubmitBody = {
+      agent_name: "pippit_video_part_agent",
+      call_source: "pippit_cli",
+      message: resolved.prompt ?? "",
+      video_part_tool_param: videoPartToolParam,
+    };
+
+    submitData = await client.post("/api/biz/v1/skill/submit_run", skillSubmitBody, {
+      query: { babi_param: JSON.stringify(skillBabiParam) },
+      signal,
+    });
+  } else {
+    const workspaceId = await client.ensureWorkspaceId(signal);
+    const threadId = randomUUID();
+    const runId = randomUUID();
+    const messageId = randomUUID();
+
+    const babiParam = {
+      user_message_id: messageId,
+      enter_from: "web",
+      scene_lv1: "ai_agent",
+      scene_lv2: "front_tool",
+      edit_type: "instant_video",
+      tool_id: "instant_video",
+      tab_name: "other",
+    };
+
+    const runExtra = {
+      client_extra: {
+        edit_type: "instant_video",
+        position: "home",
+        entrance_from: "web",
+        tab_name: "other",
+      },
+      babi_param: babiParam,
+    };
+
+    const submitBody = {
+      thread_id: threadId,
+      run_id: runId,
+      agent_name: "pippit_video_part_agent",
+      entrance_from: "web",
+      user_info: {
+        consumer_uid: "0",
+        workspace_id: workspaceId,
+        app_id: DEFAULT_APP_ID,
+      },
+      message: {
+        message_id: messageId,
+        role: "user",
+        thread_id: threadId,
+        run_id: runId,
+        created_at: client.now(),
+        content: [
+          {
+            type: "data",
+            sub_type: "biz/x_data_direct_tool_call_req",
+            data: JSON.stringify({
+              tool_name: "biz/x_tool_name_video_part",
+              param: JSON.stringify(param),
+            }),
+            hidden: false,
+            is_thought: false,
+          },
+        ],
+      },
+      run_extra: JSON.stringify(runExtra),
+    };
+
+    submitData = await client.post("/api/biz/v1/agent/submit_run", submitBody, {
+      query: { babi_param: JSON.stringify(babiParam) },
+      signal,
+    });
+  }
+
+  const returnedThreadId = submitData?.run?.thread_id ?? submitData?.thread_id;
+  const returnedRunId = submitData?.run?.run_id ?? submitData?.run_id;
+  if (!returnedThreadId || !returnedRunId) {
+    throw new Error(
+      "XiaoYunQue submit_run response did not contain data.run.thread_id and data.run.run_id."
+    );
+  }
+
+  const taskId = `${returnedThreadId}:${returnedRunId}`;
+  if (pool && typeof pool.rememberTask === "function") {
+    const meta = {
+      ...(slot ? { slot } : {}),
+      ...(resolved?.model ? { model: resolved.model } : {}),
+    };
+    pool.rememberTask(taskId, meta);
+    pool.rememberTask(String(returnedRunId), meta);
+  }
+
+  const webLink = submitData?.web_thread_link ?? submitData?.run?.web_thread_link ?? undefined;
+
+  return omitUndefined({
+    task_id: taskId,
+    thread_id: String(returnedThreadId),
+    run_id: String(returnedRunId),
+    web_link: webLink,
+    model: resolved.model,
+    params_sent: stripAssetUrlsFromParam(param),
+    estimated_credits: resolved.static_estimated_credits ?? undefined,
+    audio_control: resolved.audio_control,
+    warning: resolved.warning,
+  });
 }
 
 export function createTools(clientOrPool) {
@@ -1716,253 +2004,18 @@ export function createTools(clientOrPool) {
           waitSeconds = parsedWait;
         }
 
-        // If a custom model key is not in the static table, check the live model list before rejecting
-        let liveModelItem = null;
-        const requestedModel =
-          args.model !== undefined && args.model !== null && String(args.model).trim() !== ""
-            ? String(args.model).trim()
-            : client.defaultModel;
-        if (!args.draft_task_id && !findStaticModel(requestedModel) && client.hasCredentials()) {
-          try {
-            let liveRes;
-            if (useAccessKey) {
-              liveRes = await client.post(
-                "/api/biz/v1/skill/get_available_model_list",
-                {
-                  scene: "web_turbo_video_generator",
-                  source_model_key: "",
-                },
-                { signal }
-              );
-            } else {
-              const wsId = await client.ensureWorkspaceId(signal);
-              liveRes = await client.post(
-                "/api/biz/v1/agent/get_available_model_list",
-                {
-                  scene: "web_turbo_video_generator",
-                  source_model_key: "",
-                  user_info: {
-                    consumer_uid: "0",
-                    workspace_id: wsId,
-                    app_id: DEFAULT_APP_ID,
-                  },
-                },
-                { signal }
-              );
-            }
-            const rawModels = liveRes?.config?.models ?? liveRes?.models ?? [];
-            liveModelItem =
-              rawModels.find(
-                (m) => m && String(m.key || m.id || "").toLowerCase() === requestedModel.toLowerCase()
-              ) ?? null;
-          } catch (err) {
-            if (err?.isLoginError || err?.isAntiBot) throw err;
-          }
-        }
-
-        const resolved = resolveAndValidateVideoParams(args, {
-          defaultModel: client.defaultModel,
-          requirePrompt: !args.draft_task_id,
-          liveModelItem,
-        });
-
-        let param;
-        const images = [];
-        const videos = [];
-        const audios = [];
-
-        if (resolved.isDraftUpgrade) {
-          param = resolved.param;
-        } else {
-          const imgUploadOpts = {
-            assetType: "2",
-            maxBytes: resolved.schema.max_image_bytes,
-            acceptedFormats: resolved.schema.accepted_image_formats,
-            modelKey: resolved.model,
-            signal,
-          };
-          if (resolved.mode === "first_last_frame") {
-            images.push(await resolveMediaAssetInput(client, resolved.first_frame, imgUploadOpts));
-            if (resolved.last_frame) {
-              images.push(await resolveMediaAssetInput(client, resolved.last_frame, imgUploadOpts));
-            }
-          } else {
-            for (const img of resolved.reference_images) {
-              images.push(await resolveMediaAssetInput(client, img, imgUploadOpts));
-            }
-            for (const vid of resolved.reference_videos) {
-              videos.push(await resolveMediaAssetInput(client, vid, { assetType: "1", signal }));
-            }
-            for (const aud of resolved.reference_audios) {
-              audios.push(await resolveMediaAssetInput(client, aud, { assetType: "4", signal }));
-            }
-          }
-
-          param = omitUndefined({
-            images,
-            videos,
-            audios,
-            prompt: resolved.prompt,
-            duration_sec: resolved.duration,
-            ratio: resolved.aspect_ratio,
-            resolution: resolved.resolution,
-            ...(useAccessKey ? {} : { language: "zh" }),
-            model: resolved.model,
-            seed: resolved.seed,
-            generate_type: resolved.generate_type,
-            task_type: resolved.task_type,
-            draft: resolved.draft,
-          });
-        }
-
-        let submitData;
-        if (useAccessKey) {
-          const toSkillAssets = (arr) =>
-            Array.isArray(arr) && arr.length > 0
-              ? arr.map((item) => ({
-                  pippit_asset_id: String(item.pippit_asset_id ?? item.asset_id),
-                }))
-              : undefined;
-
-          const videoPartToolParam = resolved.isDraftUpgrade
-            ? omitUndefined({
-                prompt: resolved.param.prompt ?? "",
-                model: resolved.param.model,
-                draft: false,
-                draft_task_id: resolved.param.draft_task_id,
-              })
-            : omitUndefined({
-                images: toSkillAssets(images),
-                prompt: resolved.prompt,
-                duration_sec: resolved.duration,
-                ratio: resolved.aspect_ratio,
-                videos: toSkillAssets(videos),
-                audios: toSkillAssets(audios),
-                model: resolved.model,
-                resolution: resolved.resolution,
-                generate_type: resolved.generate_type,
-                task_type: resolved.task_type,
-                seed: resolved.seed,
-                draft: resolved.draft,
-              });
-
-          const skillBabiParam = {
-            edit_type: "instant_video",
-            enter_from: "skill",
-            scene_lv1: "ai_agent",
-            scene_lv2: "front_tool",
-            tab_name: "other",
-            tool_id: "instant_video",
-          };
-
-          const skillSubmitBody = {
-            agent_name: "pippit_video_part_agent",
-            call_source: "pippit_cli",
-            message: resolved.prompt ?? "",
-            video_part_tool_param: videoPartToolParam,
-          };
-
-          submitData = await client.post("/api/biz/v1/skill/submit_run", skillSubmitBody, {
-            query: { babi_param: JSON.stringify(skillBabiParam) },
-            signal,
-          });
-        } else {
-          const workspaceId = await client.ensureWorkspaceId(signal);
-          const threadId = randomUUID();
-          const runId = randomUUID();
-          const messageId = randomUUID();
-
-          const babiParam = {
-            user_message_id: messageId,
-            enter_from: "web",
-            scene_lv1: "ai_agent",
-            scene_lv2: "front_tool",
-            edit_type: "instant_video",
-            tool_id: "instant_video",
-            tab_name: "other",
-          };
-
-          const runExtra = {
-            client_extra: {
-              edit_type: "instant_video",
-              position: "home",
-              entrance_from: "web",
-              tab_name: "other",
-            },
-            babi_param: babiParam,
-          };
-
-          const submitBody = {
-            thread_id: threadId,
-            run_id: runId,
-            agent_name: "pippit_video_part_agent",
-            entrance_from: "web",
-            user_info: {
-              consumer_uid: "0",
-              workspace_id: workspaceId,
-              app_id: DEFAULT_APP_ID,
-            },
-            message: {
-              message_id: messageId,
-              role: "user",
-              thread_id: threadId,
-              run_id: runId,
-              created_at: client.now(),
-              content: [
-                {
-                  type: "data",
-                  sub_type: "biz/x_data_direct_tool_call_req",
-                  data: JSON.stringify({
-                    tool_name: "biz/x_tool_name_video_part",
-                    param: JSON.stringify(param),
-                  }),
-                  hidden: false,
-                  is_thought: false,
-                },
-              ],
-            },
-            run_extra: JSON.stringify(runExtra),
-          };
-
-          submitData = await client.post("/api/biz/v1/agent/submit_run", submitBody, {
-            query: { babi_param: JSON.stringify(babiParam) },
-            signal,
-          });
-        }
-
-        const returnedThreadId = submitData?.run?.thread_id ?? submitData?.thread_id;
-        const returnedRunId = submitData?.run?.run_id ?? submitData?.run_id;
-        if (!returnedThreadId || !returnedRunId) {
-          throw new Error(
-            "XiaoYunQue submit_run response did not contain data.run.thread_id and data.run.run_id."
-          );
-        }
-
-        const taskId = `${returnedThreadId}:${returnedRunId}`;
-        if (hasPool && slot) {
-          clientOrPool.rememberTask(taskId, slot);
-          clientOrPool.rememberTask(String(returnedRunId), slot);
-        }
-
-        const webLink = submitData?.web_thread_link ?? submitData?.run?.web_thread_link ?? undefined;
-
-        const baseResult = omitUndefined({
-          task_id: taskId,
-          thread_id: String(returnedThreadId),
-          run_id: String(returnedRunId),
-          web_link: webLink,
-          model: resolved.model,
-          params_sent: stripAssetUrlsFromParam(param),
-          estimated_credits: resolved.static_estimated_credits ?? undefined,
-          audio_control: resolved.audio_control,
-          warning: resolved.warning,
+        const baseResult = await createVideoHelper(client, args, {
+          pool: hasPool ? clientOrPool : null,
+          slot,
+          liveModelCheck: true,
+          signal,
         });
 
         if (waitSeconds > 0) {
           const polled = await waitTaskHelper(
             client,
             {
-              task_id: taskId,
+              task_id: baseResult.task_id,
               timeout_seconds: waitSeconds,
               interval_seconds: Math.min(5, Math.max(0.05, waitSeconds / 2)),
             },

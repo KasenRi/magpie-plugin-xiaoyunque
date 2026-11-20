@@ -1,6 +1,6 @@
 {
   "name": "opencode-xiaoyunque",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Unofficial Magpie / OpenCode tools plugin for XiaoYunQue (小云雀 / Pippit CN, Seedance 2.5 & 2.0 video generation)",
   "type": "module",
   "main": "./index.mjs",

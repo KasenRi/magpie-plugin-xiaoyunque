@@ -21,7 +21,7 @@ argument-hint: <work-dir> [plan|estimate|generate|draft|qa|ledger]
 
 ---
 
-## 两种调用通道
+## 三种调用通道
 
 ### 通道 ①：宿主 MCP 工具 `mcp__xiaoyunque__<tool>`（交互式单步调用首选）
 宿主将 Magpie 的按插件隔离端点 `http://127.0.0.1:3425/mcp/magpie/tools/xiaoyunque` 注册为名为 `xiaoyunque` 的 MCP 服务（与 `updream` 注册 `http://127.0.0.1:3425/mcp/magpie/tools/updream` 相同），暴露以下 8 个工具：
@@ -60,6 +60,17 @@ XYQ_ENV=/path/to/.env XYQ_LEDGER="$WORK/credits_ledger.csv" \
   -p "..." -o "$WORK/clips_raw/s01_draft.mp4"
 ```
 支持子命令：`account`、`list-models`、`upload`、`estimate`、`create`、`generate`、`get`、`wait`（自动循环 ≤45s 分片直至终态）、`cancel`、`ledger`；全局支持 `--account <槽位/备注名/别名/末4位/options>` 与 `--dry-run`。
+
+### 通道 ③：Magpie 网关 OpenAI Videos API（标准接口直出）
+适用场景：只需按 OpenAI 标准视频接口出片的普通调用方（无需指定 `account`、预算门禁、积分预估或台账时用此通道；需要指定账号/预估积分/预算门禁/记台账仍用通道 ① 或 ②）。详见 [仓库 README](../../README.md) 的「通过 Magpie 网关 Key 调用」小节：
+- `GET /v1/models?kind=video` 获取模型（ID 形如 `xiaoyunque/Seedance_2.5`）；`POST /v1/videos` 创建（`model`/`prompt`/`seconds`/`size`，额外带 `resolution`/`aspect_ratio`/`mode`/`audio` 等厂商字段会原样透传）、`GET /v1/videos/{id}` 轮询、`GET /v1/videos/{id}/content` 下载 MP4。
+```bash
+ID=$(curl -s -X POST http://127.0.0.1:3425/v1/videos -H "Authorization: Bearer $MAGPIE_KEY" -H "Content-Type: application/json" \
+  -d '{"model":"xiaoyunque/Seedance_2.5","prompt":"清晨山溪薄雾","seconds":5,"size":"1280x720","audio":false}' | jq -r .id)
+curl -s http://127.0.0.1:3425/v1/videos/$ID -H "Authorization: Bearer $MAGPIE_KEY"
+curl -sL http://127.0.0.1:3425/v1/videos/$ID/content -H "Authorization: Bearer $MAGPIE_KEY" -o out.mp4
+```
+- **注意事项**：向这些模型发 `/v1/chat/completions` 会直接回 `400`；只放行 `group/*` 的 Key 虽可通过 `group/<id>` 创建但轮询和下载会 `403`，Key 需同时放行 `xiaoyunque/*`（或使用不限模型的 Key）。
 
 ---
 

@@ -724,9 +724,11 @@ test("index.mjs exports only the plugin function and _internal, and all tools sa
   assert.deepEqual(toolNames, [
     "account",
     "list_video_models",
+    "list_image_models",
     "upload_image",
     "estimate_credits",
     "create_video",
+    "create_image",
     "get_task",
     "wait_task",
     "cancel_task",
@@ -1735,13 +1737,21 @@ test("config and auth hooks: declares 11 video models, auth.loader OpenAI adapte
     }
   );
 
-  // 1. config hook declares provider display name, npm, api, and all 11 video models with modalities
+  // 1. config hook declares provider display name, npm, api, and all 11 video + 18 image models with modalities
   const cfg = {};
   await hooks.config(cfg);
   assert.equal(cfg.provider.xiaoyunque.name, "小云雀 (XiaoYunQue)");
   assert.equal(cfg.provider.xiaoyunque.npm, "@ai-sdk/openai-compatible");
   const modelKeys = Object.keys(cfg.provider.xiaoyunque.models);
-  assert.equal(modelKeys.length, 11);
+  assert.equal(modelKeys.length, 29);
+  assert.deepEqual(cfg.provider.xiaoyunque.models["gpt_image_2_5_sunburst"].modalities, {
+    input: ["text", "image"],
+    output: ["image"],
+  });
+  assert.deepEqual(cfg.provider.xiaoyunque.models["seedream_5.5"].modalities, {
+    input: ["text", "image"],
+    output: ["image"],
+  });
   assert.deepEqual(cfg.provider.xiaoyunque.models["Seedance_2.5"].modalities, {
     input: ["text", "image", "video", "audio"],
     output: ["video"],
@@ -2571,6 +2581,293 @@ test("auth.loader OpenAI GET /videos/{id} across restart: prefers local memory/p
   // 3) When not locally recorded and upstream returns an unrecognized/chat model name, ignores it and falls back to default
   const polledUnknownUpstream = await (await loaded2.fetch(`${loaded2.baseURL}/videos/thr_x:run_with_unknown_llm_model`, { method: "GET" })).json();
   assert.equal(polledUnknownUpstream.model, "Seedance_2.5");
+});
+
+test("image models: list_image_models, ratio enum mapping (1:1=6, 4:3=4, 3:4=5), create_image Skill API, and biz/x_data_image extraction", async (t) => {
+  const f = await startFakeXYQServer(t);
+  const capturedSubmits = [];
+
+  f.state.customHandler = async (record, sendJson) => {
+    if (record.pathname === "/api/biz/v1/skill/get_available_model_list" && record.body?.scene === "web_image_agent") {
+      sendJson(200, {
+        ret: "0",
+        data: {
+          scene: "web_image_agent",
+          config: {
+            models: [
+              {
+                kind: "image",
+                key: "gpt_image_2_5_sunburst",
+                name: "智能图片V2.5 Pro",
+                supported_ratio_list: [2, 3, 4, 5, 6, 13],
+                default_ratio: 2,
+                image_total_limit: 16,
+                parameter_config: {
+                  dimensions: [
+                    { key: "effort", default_value: "low", option_list: [{ value: "low" }, { value: "high" }] },
+                    { key: "resolution", default_value: "1K", option_list: [{ value: "1K" }, { value: "2K" }] },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      });
+      return true;
+    }
+    if (record.pathname === "/api/biz/v1/skill/submit_run" && record.body?.agent_name === "pippit_nest_agent") {
+      capturedSubmits.push(record.body);
+      sendJson(200, {
+        ret: "0",
+        data: {
+          run: { thread_id: "skill_img_thr_1", run_id: "skill_img_run_1", state: 1 },
+          web_thread_link: "https://xyq.jianying.com/home?thread_id=skill_img_thr_1",
+        },
+      });
+      return true;
+    }
+    if (record.pathname === "/api/biz/v1/skill/get_thread" && record.body?.thread_id === "skill_img_thr_1") {
+      sendJson(200, {
+        ret: "0",
+        data: {
+          thread: {
+            thread_id: "skill_img_thr_1",
+            run_list: [
+              {
+                thread_id: "skill_img_thr_1",
+                run_id: "skill_img_run_1",
+                state: 3,
+                entry_list: [
+                  {
+                    type: 1,
+                    message: {
+                      content: [
+                        {
+                          sub_type: "biz/general_agent_settings",
+                          data: JSON.stringify({ image_model: "gpt_image_2_5_sunburst", ratio: 6, resolution: "2K" }),
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    type: 2,
+                    artifact: {
+                      content: [
+                        {
+                          sub_type: "biz/x_data_image",
+                          pippit_asset_id: "99887766",
+                          data: JSON.stringify({
+                            image: {
+                              asset_id: "7714212760960287256",
+                              url: "https://img.xyq.test/out.jpg?a=1&amp;b=2",
+                              metadata: { width: 1536, height: 1536, format: "jpeg" },
+                              mime_format: "image/jpeg",
+                            },
+                            generation: { prompt: "Revised cat prompt" },
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      });
+      return true;
+    }
+    return false;
+  };
+
+  const hooks = await XiaoYunQuePlugin(
+    { directory: f.tempDir },
+    {
+      baseUrl: f.baseUrl,
+      skillBaseUrl: f.baseUrl,
+      accessKey: f.state.validAccessKey,
+      now: FIXED_NOW_MS,
+    }
+  );
+
+  // 1. Offline & live list_image_models
+  const staticList = await hooks.tool.list_image_models.execute({});
+  assert.equal(staticList.models.length, 18);
+  assert.equal(staticList.scene, "web_image_agent");
+  const liveList = await hooks.tool.list_image_models.execute({ live: true });
+  assert.equal(liveList.source, "live");
+  assert.equal(liveList.models.length, 1);
+  assert.equal(liveList.models[0].key, "gpt_image_2_5_sunburst");
+
+  // 2. Verify exact Pippit ratio codes (4=4:3, 5=3:4, 6=1:1) and name lookup
+  const r1 = _internal.resolveAndValidateImageParams({ prompt: "cat", model: "智能图片V2.5 Pro", ratio: "1:1", resolution: "2k", effort: "high", count: 2 });
+  assert.equal(r1.model, "gpt_image_2_5_sunburst");
+  assert.equal(r1.ratio_code, 6);
+  assert.equal(r1.resolution, "2K");
+  assert.equal(r1.effort, "high");
+  assert.equal(r1.generate_image_count, 2);
+
+  assert.equal(_internal.resolveImageRatioInput("4:3").code, 4);
+  assert.equal(_internal.resolveImageRatioInput("3:4").code, 5);
+  assert.equal(_internal.resolveImageRatioInput("1:1").code, 6);
+  assert.equal(_internal.resolveImageRatioInput("auto").code, 0);
+
+  // 3. create_image submits agent_name="pippit_nest_agent" + general_agent_settings and wait_task extracts images[]
+  const created = await hooks.tool.create_image.execute({
+    prompt: "A sunny orange cat",
+    model: "gpt_image_2_5_sunburst",
+    ratio: "1:1",
+    resolution: "2K",
+    effort: "medium",
+    count: 1,
+    wait_seconds: 2,
+  });
+  assert.equal(capturedSubmits.length, 1);
+  assert.equal(capturedSubmits[0].agent_name, "pippit_nest_agent");
+  assert.deepEqual(capturedSubmits[0].general_agent_settings, {
+    image_model: "gpt_image_2_5_sunburst",
+    ratio: 6,
+    resolution: "2K",
+    image_effort: "medium",
+    generate_image_count: 1,
+  });
+  assert.equal(created.status, "completed");
+  assert.equal(created.images.length, 1);
+  assert.equal(created.images[0].image_url, "https://img.xyq.test/out.jpg?a=1&b=2");
+  assert.equal(created.images[0].revised_prompt, "Revised cat prompt");
+});
+
+test("auth.loader OpenAI images adapter: POST /images/generations, POST /images/edits (multipart + JSON), and chat 400 guard", async (t) => {
+  const f = await startFakeXYQServer(t);
+  const fakeImgBytes = Buffer.from("ffd8ffe000104a464946", "hex");
+  const capturedSubmits = [];
+
+  f.state.customHandler = async (record, sendJson) => {
+    if (record.pathname === "/api/biz/v1/skill/submit_run" && record.body?.agent_name === "pippit_nest_agent") {
+      capturedSubmits.push(record.body);
+      const id = capturedSubmits.length;
+      sendJson(200, {
+        ret: "0",
+        data: {
+          run: { thread_id: `skill_oai_thr_${id}`, run_id: `skill_oai_run_${id}`, state: 1 },
+        },
+      });
+      return true;
+    }
+    if (record.pathname === "/api/biz/v1/skill/get_thread" && String(record.body?.thread_id || "").startsWith("skill_oai_thr_")) {
+      sendJson(200, {
+        ret: "0",
+        data: {
+          thread: {
+            thread_id: record.body.thread_id,
+            run_list: [
+              {
+                thread_id: record.body.thread_id,
+                run_id: record.body.run_id,
+                state: 3,
+                entry_list: [
+                  {
+                    type: 2,
+                    artifact: {
+                      content: [
+                        {
+                          sub_type: "biz/x_data_image",
+                          data: JSON.stringify({
+                            image: {
+                              asset_id: "img_asset_1",
+                              url: "https://img.xyq.test/generated.jpg",
+                              metadata: { width: 1024, height: 1024, format: "jpeg" },
+                            },
+                            generation: { prompt: "Enhanced studio render" },
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      });
+      return true;
+    }
+    return false;
+  };
+
+  const client = new _internal.XiaoYunQueClient({
+    baseUrl: f.baseUrl,
+    skillBaseUrl: f.baseUrl,
+    accessKey: f.state.validAccessKey,
+    now: FIXED_NOW_MS,
+  });
+
+  const oaiFetch = _internal.createXiaoYunQueOpenAIFetch({
+    getClient: async () => client,
+    imagePollIntervalSeconds: 0.02,
+    imagePollTimeoutSeconds: 5,
+    downloadFetch: async () =>
+      new Response(fakeImgBytes, { status: 200, headers: { "content-type": "image/jpeg" } }),
+  });
+
+  // 1. Chat 400 guard distinguishes image model vs video model
+  const chatRes = await oaiFetch(`${f.baseUrl}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "seedream_5.5", messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(chatRes.status, 400);
+  const chatErr = await chatRes.json();
+  assert.match(chatErr.error.message, /image generation model/i);
+  assert.match(chatErr.error.message, /\/v1\/images\/generations/);
+
+  // 2. POST /v1/images/generations -> b64_json + revised_prompt
+  const genRes = await oaiFetch(`${f.baseUrl}/v1/images/generations`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "gpt_image_2_5_sunburst",
+      prompt: "Minimalist ceramic vase",
+      size: "1024x1024",
+      quality: "hd",
+      n: 1,
+    }),
+  });
+  assert.equal(genRes.status, 200);
+  const genJson = await genRes.json();
+  assert.equal(genJson.data.length, 1);
+  assert.equal(genJson.data[0].b64_json, fakeImgBytes.toString("base64"));
+  assert.equal(genJson.data[0].revised_prompt, "Enhanced studio render");
+  assert.equal(capturedSubmits[0].general_agent_settings.ratio, 6);
+  assert.equal(capturedSubmits[0].general_agent_settings.image_effort, "high");
+
+  // 3. POST /v1/images/edits with multipart/form-data (Magpie draw.go format)
+  const form = new FormData();
+  form.set("model", "seedream_5.5");
+  form.set("prompt", "Make it golden hour");
+  form.set("size", "2048x1152");
+  form.append("image", new Blob([fakeImgBytes], { type: "image/jpeg" }), "vase.jpg");
+
+  const editRes = await oaiFetch(`${f.baseUrl}/v1/images/edits`, {
+    method: "POST",
+    body: form,
+  });
+  assert.equal(editRes.status, 200);
+  const editJson = await editRes.json();
+  assert.equal(editJson.data.length, 1);
+  assert.equal(editJson.data[0].b64_json, fakeImgBytes.toString("base64"));
+  assert.equal(capturedSubmits[1].general_agent_settings.image_model, "seedream_5.5");
+  assert.equal(capturedSubmits[1].general_agent_settings.ratio, 2); // 16:9
+  assert.equal(capturedSubmits[1].general_agent_settings.resolution, "2K");
+  assert.equal(capturedSubmits[1].asset_ids.length, 1);
+
+  // 4. POST /v1/images/edits without image -> 400
+  const badEdit = await oaiFetch(`${f.baseUrl}/v1/images/edits`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "seedream_5.5", prompt: "missing img" }),
+  });
+  assert.equal(badEdit.status, 400);
 });
 
 

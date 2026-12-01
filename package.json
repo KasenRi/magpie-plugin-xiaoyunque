@@ -1,7 +1,7 @@
 {
   "name": "opencode-xiaoyunque",
-  "version": "0.3.0",
-  "description": "Unofficial Magpie / OpenCode tools plugin for XiaoYunQue (小云雀 / Pippit CN, Seedance 2.5 & 2.0 video generation)",
+  "version": "0.4.0",
+  "description": "Unofficial Magpie / OpenCode tools & provider plugin for XiaoYunQue (小云雀 / Pippit CN, video & image generation: Seedance 2.5/2.0, GPT Image 2.5/2, NanoPro/Nano2, Seedream 5.5/5.0/4.5, Qwen Image 3.0, Midjourney V8.2, Anycook)",
   "type": "module",
   "main": "./index.mjs",
   "files": [
@@ -23,13 +23,15 @@
     "xiaoyunque",
     "pippit",
     "seedance",
-    "video-generation"
+    "seedream",
+    "video-generation",
+    "image-generation"
   ],
   "magpie": {
-    "name": "小云雀 视频生成",
+    "name": "小云雀 视频与图片生成",
     "summary": {
-      "en": "Generate AI videos with XiaoYunQue / Pippit CN (Seedance 2.5 / 2.0 t2v, first-last frame, multi-modal reference-to-video, video edit, and video extend) as MCP tools",
-      "zh": "通过小云雀（XiaoYunQue / Pippit CN）官方 Access Key 或网页端 Cookie 调用 Seedance 2.5 / 2.0 文生视频、首尾帧、多模态参考生视频、视频编辑与视频延长 MCP 工具"
+      "en": "Generate AI videos & images with XiaoYunQue / Pippit CN (OpenAI /v1/videos & /v1/images gateway + MCP tools)",
+      "zh": "通过小云雀（XiaoYunQue / Pippit CN）调用视频与图片生成模型（Seedance 2.5/2.0 + 智能图片 V2.5/NanoPro/Seedream 5.5/Qwen Image 3.0/Midjourney），支持 OpenAI /v1/videos 与 /v1/images 网关及 MCP 工具"
     }
   },
   "engines": {

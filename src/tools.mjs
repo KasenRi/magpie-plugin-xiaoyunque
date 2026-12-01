@@ -12,6 +12,16 @@ import {
   normalizeLiveModelItem,
   resolveAndValidateVideoParams,
 } from "./models.mjs";
+import {
+  ALL_IMAGE_MODEL_KEYS,
+  DEFAULT_IMAGE_AGENT,
+  DEFAULT_IMAGE_MODEL,
+  DEFAULT_IMAGE_SCENE,
+  STATIC_IMAGE_MODELS,
+  findStaticImageModel,
+  normalizeLiveImageModelItem,
+  resolveAndValidateImageParams,
+} from "./image-models.mjs";
 
 export const MAX_UPLOAD_BYTES = 30 * 1024 * 1024; // 30 MB
 
@@ -21,8 +31,10 @@ export const RUN_STATE_MAP = {
   3: "completed",
   4: "failed",
   5: "canceled",
+  6: "input_required",
   7: "running",
   8: "running",
+  9: "interrupted",
 };
 
 const ALLOWED_IMAGE_FORMATS = new Set(["jpg", "jpeg", "png", "webp", "bmp", "gif", "heic", "heif"]);
@@ -573,6 +585,57 @@ export function normalizeRunToTaskResult(run, { thread_id, run_id, nowMs = Date.
     }
   }
 
+  // 2b. Extract images from artifact entries with sub_type "biz/x_data_image"
+  const images = [];
+  const seenImageUrls = new Set();
+  for (const { item } of contentItems) {
+    if (item.sub_type === "biz/x_data_image" && item.data) {
+      try {
+        const parsed = typeof item.data === "string" ? JSON.parse(item.data) : item.data;
+        const img = parsed?.image ?? parsed;
+        if (img && typeof img === "object") {
+          const rawImageUrl = img.url || img.download_url || img.origin_url || "";
+          const imageUrl = unescapeUrl(rawImageUrl);
+          if (imageUrl && !seenImageUrls.has(imageUrl)) {
+            seenImageUrls.add(imageUrl);
+            const width = img.width ?? img.metadata?.width ?? null;
+            const height = img.height ?? img.metadata?.height ?? null;
+            const format = img.metadata?.format || null;
+            const mimeFormat = img.mime_format || img.metadata?.mime || null;
+            const pippitAssetId =
+              item.pippit_asset_id !== undefined && item.pippit_asset_id !== null
+                ? String(item.pippit_asset_id)
+                : img.pippit_asset_id !== undefined && img.pippit_asset_id !== null
+                ? String(img.pippit_asset_id)
+                : img.picture_id !== undefined && img.picture_id !== null
+                ? String(img.picture_id)
+                : null;
+            const revisedPrompt =
+              typeof parsed?.generation?.prompt === "string" && parsed.generation.prompt.trim()
+                ? parsed.generation.prompt.trim()
+                : undefined;
+
+            images.push(
+              omitUndefined({
+                image_url: imageUrl,
+                width,
+                height,
+                format,
+                mime_format: mimeFormat,
+                asset_id: img.asset_id ? String(img.asset_id) : undefined,
+                pippit_asset_id: pippitAssetId,
+                caption: typeof img.caption === "string" && img.caption.trim() ? img.caption.trim() : undefined,
+                revised_prompt: revisedPrompt,
+              })
+            );
+          }
+        }
+      } catch {
+        // Ignore malformed image artifact
+      }
+    }
+  }
+
   // 3. Extract credit_consumption
   let creditConsumption = null;
   if (run?.credit_consumption && typeof run.credit_consumption === "object") {
@@ -637,9 +700,11 @@ export function normalizeRunToTaskResult(run, { thread_id, run_id, nowMs = Date.
         let cand =
           parsed.model_key ||
           parsed.model ||
+          parsed.image_model ||
           parsed.video?.model_key ||
           parsed.video?.model ||
           parsed.video_part_tool_param?.model ||
+          parsed.general_agent_settings?.image_model ||
           "";
         if (!cand && item.sub_type === "biz/x_data_direct_tool_call_req" && parsed.param) {
           const inner = typeof parsed.param === "string" ? JSON.parse(parsed.param) : parsed.param;
@@ -667,6 +732,7 @@ export function normalizeRunToTaskResult(run, { thread_id, run_id, nowMs = Date.
     credit_consumption: creditConsumption,
     fail_reason: failReason,
     videos,
+    ...(images.length > 0 ? { images } : {}),
   });
 }
 
@@ -888,19 +954,20 @@ function abortableSleep(ms, signal) {
   });
 }
 
-const TERMINAL_STATUSES = new Set(["completed", "failed", "canceled"]);
+const TERMINAL_STATUSES = new Set(["completed", "failed", "canceled", "interrupted"]);
 
 export async function waitTaskHelper(
   client,
-  { task_id, thread_id, run_id, timeout_seconds = 40, interval_seconds = 5, download_dir, output_path } = {},
+  { task_id, thread_id, run_id, timeout_seconds = 40, interval_seconds = 5, max_timeout_seconds = 45, download_dir, output_path } = {},
   signal
 ) {
   const ids = parseTaskIdentifier({ task_id, thread_id, run_id });
-  const timeoutSec = Math.min(45, Math.max(0, Number(timeout_seconds ?? 40)));
+  const cap = Number.isFinite(Number(max_timeout_seconds)) && Number(max_timeout_seconds) > 0 ? Number(max_timeout_seconds) : 45;
+  const timeoutSec = Math.min(cap, Math.max(0, Number(timeout_seconds ?? 40)));
   const intervalSec = Math.min(30, Math.max(0.02, Number(interval_seconds ?? 5)));
   const startMs = Date.now();
   const deadlineMs = startMs + timeoutSec * 1000;
-  const hardCeilingMs = startMs + 47_000;
+  const hardCeilingMs = startMs + Math.max(47_000, (timeoutSec + 10) * 1000);
 
   let lastResult = await getTaskHelper(
     client,
@@ -1394,6 +1461,262 @@ export async function createVideoHelper(
   });
 }
 
+const IMAGE_PARAM_PROPERTIES = {
+  model: {
+    type: "string",
+    description:
+      `XiaoYunQue image model key or display name (default '${DEFAULT_IMAGE_MODEL}'). Supports gpt_image_2_5_sunburst, gpt_image_2_5_flare, gpt_image_2, NanoPro, nova2_1, Nano2, ali_midjourney_8_2, seedream_5.5, seedream_5.0_pro, seedream_5.0_flash, seedream_5.0, seedream_4.5, seedream_4.3, qwen_image_3.0_pro, qwen_image_3.0, anydream_2, anycook_1_standard, anycook_1_creative. Call list_image_models for full specs.`,
+  },
+  ratio: {
+    type: "string",
+    description:
+      "Aspect ratio string ('16:9', '9:16', '4:3', '3:4', '1:1', '21:9', 'adaptive'/'auto') or integer enum (0=adaptive, 2=16:9, 3=9:16, 4=4:3, 5=3:4, 6=1:1, 13=21:9).",
+  },
+  aspect_ratio: {
+    type: "string",
+    description: "Alias for 'ratio' (画面比例).",
+  },
+  resolution: {
+    type: "string",
+    description:
+      "Output resolution tier (图片分辨率, e.g. '1K', '1.5K', '2K', '3K', '4K' depending on the model).",
+  },
+  effort: {
+    type: "string",
+    enum: ["low", "medium", "high", "xhigh", "max"],
+    description:
+      "Reasoning effort / quality tier (推理强度; supported on gpt_image_2_5_sunburst/flare: low/medium/high/xhigh/max, gpt_image_2: low/medium/high).",
+  },
+  count: {
+    type: "integer",
+    minimum: 1,
+    maximum: 10,
+    description: "Number of images to generate (生成图片张数, 1-10).",
+  },
+  reference_images: {
+    type: "array",
+    items: { type: "string" },
+    description:
+      "Optional reference images (local file paths, HTTP(S) URLs, data:image/... URIs, or pippit_asset_id from upload_image) for image editing or reference-guided generation.",
+  },
+};
+
+export async function createImageHelper(
+  client,
+  args = {},
+  { pool = null, slot = null, liveModelCheck = true, signal } = {}
+) {
+  const useAccessKey = client.isAccessKeyMode();
+
+  // If custom model key is not in static list, query live web_image_agent catalog before rejecting
+  let liveModelItem = null;
+  const requestedModel =
+    args.model !== undefined && args.model !== null && String(args.model).trim() !== ""
+      ? String(args.model).trim()
+      : DEFAULT_IMAGE_MODEL;
+
+  if (liveModelCheck && !findStaticImageModel(requestedModel) && client.hasCredentials()) {
+    try {
+      let liveRes;
+      if (useAccessKey) {
+        liveRes = await client.post(
+          "/api/biz/v1/skill/get_available_model_list",
+          {
+            scene: DEFAULT_IMAGE_SCENE,
+            source_model_key: "",
+          },
+          { signal }
+        );
+      } else {
+        const wsId = await client.ensureWorkspaceId(signal);
+        liveRes = await client.post(
+          "/api/biz/v1/agent/get_available_model_list",
+          {
+            scene: DEFAULT_IMAGE_SCENE,
+            source_model_key: "",
+            user_info: {
+              consumer_uid: "0",
+              workspace_id: wsId,
+              app_id: DEFAULT_APP_ID,
+            },
+          },
+          { signal }
+        );
+      }
+      const rawModels = liveRes?.config?.models ?? liveRes?.models ?? [];
+      liveModelItem =
+        rawModels.find(
+          (m) =>
+            m &&
+            (String(m.key || m.id || "").toLowerCase() === requestedModel.toLowerCase() ||
+              String(m.name || "").toLowerCase() === requestedModel.toLowerCase())
+        ) ?? null;
+    } catch (err) {
+      if (err?.isLoginError || err?.isAntiBot) throw err;
+    }
+  }
+
+  const resolved = resolveAndValidateImageParams(args, {
+    defaultModel: DEFAULT_IMAGE_MODEL,
+    requirePrompt: true,
+    liveModelItem,
+  });
+
+  // Upload any reference images on the selected account
+  const uploadedAssets = [];
+  if (resolved.reference_images.length > 0) {
+    const imgUploadOpts = {
+      assetType: "2",
+      maxBytes: resolved.schema.max_image_bytes,
+      acceptedFormats: resolved.schema.accepted_image_formats,
+      modelKey: resolved.model,
+      signal,
+    };
+    for (const img of resolved.reference_images) {
+      uploadedAssets.push(await resolveMediaAssetInput(client, img, imgUploadOpts));
+    }
+  }
+
+  const generalAgentSettings = omitUndefined({
+    image_model: resolved.model,
+    ratio: resolved.ratio_code,
+    resolution: resolved.resolution,
+    image_effort: resolved.effort,
+    generate_image_count: resolved.generate_image_count,
+  });
+
+  let submitData;
+  if (useAccessKey) {
+    const assetIds = uploadedAssets
+      .map((item) => String(item.pippit_asset_id ?? item.asset_id ?? "").trim())
+      .filter(Boolean);
+
+    const skillSubmitBody = omitUndefined({
+      agent_name: DEFAULT_IMAGE_AGENT,
+      message: resolved.prompt,
+      asset_ids: assetIds.length > 0 ? assetIds : undefined,
+      general_agent_settings: generalAgentSettings,
+    });
+
+    submitData = await client.post("/api/biz/v1/skill/submit_run", skillSubmitBody, { signal });
+  } else {
+    const workspaceId = await client.ensureWorkspaceId(signal);
+    const threadId = randomUUID();
+    const runId = randomUUID();
+    const messageId = randomUUID();
+
+    const babiParam = {
+      user_message_id: messageId,
+      enter_from: "web",
+      scene_lv1: "ai_agent",
+      scene_lv2: "front_tool",
+      edit_type: "instant_image",
+      tool_id: "instant_image",
+      tab_name: "other",
+    };
+
+    const content = [
+      {
+        type: "data",
+        sub_type: "biz/x_data_prompt_text",
+        data: JSON.stringify({
+          content: resolved.prompt,
+          reference_info_list: null,
+        }),
+        hidden: false,
+        is_thought: false,
+      },
+      {
+        type: "data",
+        sub_type: "biz/general_agent_settings",
+        data: JSON.stringify(generalAgentSettings),
+        hidden: false,
+        is_thought: false,
+      },
+    ];
+
+    for (const asset of uploadedAssets) {
+      content.push({
+        type: "data",
+        sub_type: "biz/x_data_image",
+        data: JSON.stringify({ image: asset }),
+        pippit_asset_id: asset.pippit_asset_id ? String(asset.pippit_asset_id) : undefined,
+        hidden: false,
+        is_thought: false,
+      });
+    }
+
+    const submitBody = {
+      thread_id: threadId,
+      run_id: runId,
+      agent_name: DEFAULT_IMAGE_AGENT,
+      entrance_from: "web",
+      user_info: {
+        consumer_uid: "0",
+        workspace_id: workspaceId,
+        app_id: DEFAULT_APP_ID,
+      },
+      message: {
+        message_id: messageId,
+        role: "user",
+        thread_id: threadId,
+        run_id: runId,
+        created_at: client.now(),
+        content,
+      },
+      run_extra: JSON.stringify({
+        client_extra: {
+          edit_type: "instant_image",
+          position: "home",
+          entrance_from: "web",
+          tab_name: "other",
+        },
+        babi_param: babiParam,
+      }),
+    };
+
+    submitData = await client.post("/api/biz/v1/agent/submit_run", submitBody, {
+      query: { babi_param: JSON.stringify(babiParam) },
+      signal,
+    });
+  }
+
+  const returnedThreadId = submitData?.run?.thread_id ?? submitData?.thread_id;
+  const returnedRunId = submitData?.run?.run_id ?? submitData?.run_id;
+  if (!returnedThreadId || !returnedRunId) {
+    throw new Error(
+      "XiaoYunQue image submit_run response did not contain data.run.thread_id and data.run.run_id."
+    );
+  }
+
+  const taskId = `${returnedThreadId}:${returnedRunId}`;
+  if (pool && typeof pool.rememberTask === "function") {
+    const meta = {
+      ...(slot ? { slot } : {}),
+      ...(resolved?.model ? { model: resolved.model } : {}),
+      kind: "image",
+    };
+    pool.rememberTask(taskId, meta);
+    pool.rememberTask(String(returnedRunId), meta);
+  }
+
+  const webLink = submitData?.web_thread_link ?? submitData?.run?.web_thread_link ?? undefined;
+
+  return omitUndefined({
+    task_id: taskId,
+    thread_id: String(returnedThreadId),
+    run_id: String(returnedRunId),
+    web_link: webLink,
+    model: resolved.model,
+    params_sent: {
+      prompt: resolved.prompt,
+      general_agent_settings: generalAgentSettings,
+      reference_image_count: uploadedAssets.length,
+    },
+    warning: resolved.warning,
+  });
+}
+
 export function createTools(clientOrPool) {
   const hasPool = Boolean(clientOrPool && typeof clientOrPool.resolve === "function");
 
@@ -1779,6 +2102,79 @@ export function createTools(clientOrPool) {
       },
     },
 
+    list_image_models: {
+      description:
+        "List XiaoYunQue (小云雀 / Pippit CN) image generation models (GPT Image 2.5 Pro/Fast/2, 旗舰生图 NanoPro/Nano2/nova2_1, Midjourney V8.2, Seedream 5.5/5.0/4.5/4.3, Qwen Image 3.0, Anycook) " +
+        "with their supported ratios, resolutions, efforts, and reference image limits. " +
+        "Set live=true to fetch real-time capabilities from POST /api/biz/v1/skill/get_available_model_list (scene='web_image_agent'). (列出小云雀支持的图片生成模型及参数规格)",
+      args: {
+        type: "object",
+        properties: {
+          ...ACCOUNT_ARG_PROPERTY,
+          live: {
+            type: "boolean",
+            description: "Fetch live image model catalog from XiaoYunQue (default false = offline static catalog).",
+          },
+        },
+        additionalProperties: false,
+      },
+      async execute(args = {}, ctx) {
+        const signal = ctx?.abort;
+        if (!args?.live) {
+          return {
+            source: "static",
+            scene: DEFAULT_IMAGE_SCENE,
+            default_model: DEFAULT_IMAGE_MODEL,
+            supported_model_keys: ALL_IMAGE_MODEL_KEYS,
+            models: STATIC_IMAGE_MODELS,
+          };
+        }
+
+        const { client, label } = resolveTarget({
+          account: args?.account,
+          directory: ctx?.directory,
+        });
+        let liveRes;
+        if (client.isAccessKeyMode()) {
+          liveRes = await client.post(
+            "/api/biz/v1/skill/get_available_model_list",
+            {
+              scene: DEFAULT_IMAGE_SCENE,
+              source_model_key: "",
+            },
+            { signal }
+          );
+        } else {
+          const wsId = await client.ensureWorkspaceId(signal);
+          liveRes = await client.post(
+            "/api/biz/v1/agent/get_available_model_list",
+            {
+              scene: DEFAULT_IMAGE_SCENE,
+              source_model_key: "",
+              user_info: {
+                consumer_uid: "0",
+                workspace_id: wsId,
+                app_id: DEFAULT_APP_ID,
+              },
+            },
+            { signal }
+          );
+        }
+
+        const rawModels = liveRes?.config?.models ?? liveRes?.models ?? [];
+        const models = rawModels.map(normalizeLiveImageModelItem).filter(Boolean);
+        return withAccountTag(
+          {
+            source: "live",
+            scene: DEFAULT_IMAGE_SCENE,
+            default_model: DEFAULT_IMAGE_MODEL,
+            models,
+          },
+          label
+        );
+      },
+    },
+
     upload_image: {
       description:
         "Upload an image (from an HTTP/HTTPS URL, local file path, or base64 string; max 30 MB, or max 20 MB on wan3.0; jpg/jpeg/png/webp/bmp/gif/heic/heif) to XiaoYunQue " +
@@ -2018,6 +2414,82 @@ export function createTools(clientOrPool) {
               task_id: baseResult.task_id,
               timeout_seconds: waitSeconds,
               interval_seconds: Math.min(5, Math.max(0.05, waitSeconds / 2)),
+            },
+            signal
+          );
+          return withAccountTag(
+            {
+              ...baseResult,
+              ...polled,
+            },
+            label
+          );
+        }
+
+        return withAccountTag(baseResult, label);
+      },
+    },
+
+    create_image: {
+      description:
+        "Submit an image generation or image editing task on XiaoYunQue (POST /api/biz/v1/skill/submit_run with agent_name='pippit_nest_agent'). " +
+        "Supports GPT Image 2.5 Pro/Fast/2, NanoPro/Nano2/nova2_1, Midjourney V8.2, Seedream 5.5/5.0/4.5/4.3, Qwen Image 3.0, and Anycook models. " +
+        "Local file paths, HTTP(S) URLs, or data URLs in reference_images are automatically uploaded on the selected account. " +
+        "Note: Generating images consumes XiaoYunQue credits. (创建小云雀图片生成/编辑任务；消耗账号积分)",
+      args: {
+        type: "object",
+        properties: {
+          account: {
+            type: "string",
+            description:
+              "Optional account selector (可选：指定使用哪个小云雀账号提交任务；任务创建后自动绑定 task_id 到该账号).",
+          },
+          prompt: {
+            type: "string",
+            description: "Image generation or editing prompt (图片描述提示词, required).",
+          },
+          ...IMAGE_PARAM_PROPERTIES,
+          wait_seconds: {
+            type: "number",
+            minimum: 0,
+            maximum: 40,
+            description:
+              "Seconds to wait and poll for completion before returning (0-40, default 0 = return immediately after submission).",
+          },
+        },
+        required: ["prompt"],
+        additionalProperties: false,
+      },
+      async execute(args = {}, ctx) {
+        const signal = ctx?.abort;
+        let waitSeconds = 0;
+        if (args.wait_seconds !== undefined && args.wait_seconds !== null) {
+          const parsedWait = Number(args.wait_seconds);
+          if (!Number.isFinite(parsedWait) || parsedWait < 0 || parsedWait > 40) {
+            throw new Error("Invalid 'wait_seconds': must be a number between 0 and 40.");
+          }
+          waitSeconds = parsedWait;
+        }
+
+        const { client, slot, label } = resolveTarget({
+          account: args?.account,
+          directory: ctx?.directory,
+        });
+
+        const baseResult = await createImageHelper(client, args, {
+          pool: hasPool ? clientOrPool : null,
+          slot,
+          liveModelCheck: true,
+          signal,
+        });
+
+        if (waitSeconds > 0) {
+          const polled = await waitTaskHelper(
+            client,
+            {
+              task_id: baseResult.task_id,
+              timeout_seconds: waitSeconds,
+              interval_seconds: Math.min(3, Math.max(0.05, waitSeconds / 2)),
             },
             signal
           );

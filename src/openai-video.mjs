@@ -1,5 +1,174 @@
 import { STATIC_VIDEO_MODELS, findStaticModel } from "./models.mjs";
-import { createVideoHelper, getTaskHelper, isTaskNotFoundError } from "./tools.mjs";
+import {
+  DEFAULT_IMAGE_MODEL,
+  STATIC_IMAGE_MODELS,
+  findStaticImageModel,
+} from "./image-models.mjs";
+import { createImageHelper, createVideoHelper, getTaskHelper, isTaskNotFoundError, waitTaskHelper } from "./tools.mjs";
+
+const IMAGE_RESOLUTION_PIXELS = {
+  "1k": 1024,
+  "1.5k": 1536,
+  "2k": 2048,
+  "3k": 3072,
+  "4k": 4096,
+};
+
+function parseRatioNumeric(label) {
+  const m = String(label || "").match(/^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/);
+  if (!m) return null;
+  const w = Number(m[1]);
+  const h = Number(m[2]);
+  return w > 0 && h > 0 ? w / h : null;
+}
+
+function snapImageRatio(targetRatioVal, allowedRatios = []) {
+  const pool =
+    Array.isArray(allowedRatios) && allowedRatios.length > 0
+      ? allowedRatios
+      : ["16:9", "9:16", "4:3", "3:4", "1:1", "21:9"];
+  const logTarget = Math.log(targetRatioVal);
+  let best = pool.find((r) => r !== "adaptive" && r !== "auto") || pool[0];
+  let bestDiff = Infinity;
+  for (const label of pool) {
+    const val = parseRatioNumeric(label);
+    if (!val) continue;
+    const diff = Math.abs(Math.log(val) - logTarget);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = label;
+    }
+  }
+  return best;
+}
+
+function snapImageResolution(inferredRes, allowedResolutions = []) {
+  if (!inferredRes || !Array.isArray(allowedResolutions) || allowedResolutions.length === 0) {
+    return undefined;
+  }
+  const exact = allowedResolutions.find((r) => String(r).toUpperCase() === String(inferredRes).toUpperCase());
+  if (exact) return exact;
+  const targetPx = IMAGE_RESOLUTION_PIXELS[String(inferredRes).toLowerCase()] ?? 1024;
+  let best = allowedResolutions[0];
+  let bestDist = Infinity;
+  for (const opt of allowedResolutions) {
+    const px = IMAGE_RESOLUTION_PIXELS[String(opt).toLowerCase()] ?? 1024;
+    const dist = Math.abs(px - targetPx);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = opt;
+    }
+  }
+  return best;
+}
+
+export function parseOpenAISizeToImageParams(rawSize, schema = null) {
+  const s = String(rawSize || "").trim().toLowerCase();
+  if (!s) return {};
+  if (s === "auto" || s === "adaptive") {
+    if (!schema?.ratios?.length || schema.ratios.includes("adaptive")) {
+      return { ratio: "adaptive" };
+    }
+    return {};
+  }
+  if (/^\d+(?:\.\d+)?:\d+(?:\.\d+)?$/.test(s)) {
+    if (schema?.ratios?.length) {
+      const exact = schema.ratios.find((r) => r.toLowerCase() === s);
+      if (exact) return { ratio: exact };
+      const val = parseRatioNumeric(s);
+      if (val) return { ratio: snapImageRatio(val, schema.ratios) };
+    }
+    return { ratio: s };
+  }
+  if (/^(1k|1\.5k|2k|3k|4k)$/.test(s)) {
+    return { resolution: snapImageResolution(s.toUpperCase(), schema?.resolutions) ?? s.toUpperCase() };
+  }
+  const m = s.match(/^(\d+)\s*[x×*]\s*(\d+)$/);
+  if (!m) return {};
+  const w = Number(m[1]);
+  const h = Number(m[2]);
+  if (!w || !h) return {};
+
+  const ratio = snapImageRatio(w / h, schema?.ratios);
+  const longSide = Math.max(w, h);
+  let inferredRes = "1K";
+  if (longSide >= 3200) inferredRes = "4K";
+  else if (longSide >= 2600) inferredRes = "3K";
+  else if (longSide >= 1700) inferredRes = "2K";
+  else if (longSide >= 1400) inferredRes = "1.5K";
+
+  const resolution = schema?.resolutions?.length
+    ? snapImageResolution(inferredRes, schema.resolutions)
+    : undefined;
+
+  return {
+    ratio,
+    ...(resolution ? { resolution } : {}),
+  };
+}
+
+export function mapXiaoYunQueImageRequestArgs(body = {}, defaultModel = DEFAULT_IMAGE_MODEL) {
+  const rawModel =
+    body?.model !== undefined && body?.model !== null && String(body.model).trim() !== ""
+      ? String(body.model).trim()
+      : defaultModel;
+  const schema = findStaticImageModel(rawModel);
+
+  const sizeParsed = body?.size ? parseOpenAISizeToImageParams(body.size, schema) : {};
+  const explicitRatio = body?.ratio ?? body?.aspect_ratio;
+  const ratio =
+    explicitRatio !== undefined && explicitRatio !== null && String(explicitRatio).trim() !== ""
+      ? String(explicitRatio).trim()
+      : sizeParsed.ratio;
+
+  const explicitRes = body?.resolution;
+  let resolution =
+    explicitRes !== undefined && explicitRes !== null && String(explicitRes).trim() !== ""
+      ? String(explicitRes).trim().toUpperCase()
+      : sizeParsed.resolution;
+
+  // Map OpenAI quality / effort cleanly
+  const rawEffort = body?.effort ?? body?.image_effort ?? body?.quality;
+  let effort;
+  if (rawEffort !== undefined && rawEffort !== null && String(rawEffort).trim() !== "") {
+    const lower = String(rawEffort).trim().toLowerCase();
+    if (schema?.efforts?.length > 0) {
+      if (lower === "auto") {
+        effort = undefined;
+      } else if (lower === "standard") {
+        effort = schema.efforts.includes("low") ? "low" : schema.default_effort;
+      } else if (lower === "hd") {
+        effort = schema.efforts.includes("high") ? "high" : schema.default_effort;
+      } else if (schema.efforts.includes(lower)) {
+        effort = lower;
+      } else {
+        effort = lower;
+      }
+    } else if (resolution === undefined && (lower === "hd" || lower === "high") && schema?.resolutions?.length > 0) {
+      resolution = snapImageResolution("2K", schema.resolutions);
+    }
+  }
+
+  let count;
+  const rawN = body?.count ?? body?.generate_image_count ?? body?.n;
+  if (rawN !== undefined && rawN !== null && String(rawN).trim() !== "") {
+    count = Number(rawN);
+  }
+
+  const reference_images = Array.isArray(body?.reference_images) && body.reference_images.length > 0
+    ? body.reference_images
+    : undefined;
+
+  return {
+    prompt: body?.prompt ?? "",
+    model: schema?.key || rawModel,
+    ...(ratio !== undefined ? { ratio } : {}),
+    ...(resolution !== undefined ? { resolution } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    ...(count !== undefined ? { count } : {}),
+    ...(reference_images !== undefined ? { reference_images } : {}),
+  };
+}
 
 const ASPECT_RATIO_CANDIDATES = [
   ["16:9", 16 / 9],
@@ -47,6 +216,21 @@ export function openAIErrorResponse(
 
 export function buildXiaoYunQueModelsConfig() {
   const models = {};
+
+  for (const m of STATIC_IMAGE_MODELS) {
+    models[m.key] = {
+      name: m.name || m.key,
+      limit: { context: 0, output: 0 },
+      tool_call: false,
+      reasoning: false,
+      attachment: true,
+      modalities: {
+        input: ["text", "image"],
+        output: ["image"],
+      },
+    };
+  }
+
   for (const m of STATIC_VIDEO_MODELS) {
     const inputs = ["text", "image"];
     if (m.reference_limits?.video > 0) inputs.push("video");
@@ -324,6 +508,8 @@ export function createXiaoYunQueOpenAIFetch({
   pool = null,
   slot = null,
   downloadFetch = fetch,
+  imagePollTimeoutSeconds = 240,
+  imagePollIntervalSeconds = 2,
 } = {}) {
   const taskModels = new Map();
   const rememberTaskModel = (id, model) => {
@@ -335,22 +521,34 @@ export function createXiaoYunQueOpenAIFetch({
     taskModels.set(String(id), String(model));
   };
 
+  async function blobPartToDataUrl(part) {
+    const buf = Buffer.from(await part.arrayBuffer());
+    if (!buf.length) return "";
+    const mime = (typeof part.type === "string" && part.type.trim()) || "image/png";
+    return `data:${mime};base64,${buf.toString("base64")}`;
+  }
+
   return async function xiaoYunQueOpenAIFetch(input, init = {}) {
     const reqUrl = typeof input === "string" ? input : input?.url || String(input);
     const method = String(init?.method || (input && typeof input === "object" && input.method) || "GET").toUpperCase();
     const pathname = new URL(reqUrl).pathname.replace(/\/+$/, "");
 
     if (/\/(?:chat\/completions|responses|messages)$/.test(pathname)) {
-      let modelHint = "xiaoyunque video model";
+      let modelHint = "xiaoyunque media model";
+      let isImg = false;
       if (init?.body) {
         try {
           const parsed = JSON.parse(typeof init.body === "string" ? init.body : Buffer.from(init.body).toString("utf8"));
-          if (parsed?.model) modelHint = String(parsed.model);
+          if (parsed?.model) {
+            modelHint = String(parsed.model);
+            isImg = Boolean(findStaticImageModel(modelHint)) && !findStaticModel(modelHint);
+          }
         } catch {}
       }
+      const expected = isImg ? "POST /v1/images/generations or POST /v1/images/edits" : "POST /v1/videos";
       return openAIErrorResponse(
         400,
-        `Model "${modelHint}" is a video generation model and does not support ${pathname.split("/").slice(-2).join("/")}. Use POST /v1/videos instead.`,
+        `Model "${modelHint}" is ${isImg ? "an image" : "a video"} generation model and does not support ${pathname.split("/").slice(-2).join("/")}. Use ${expected} instead.`,
         { type: "invalid_request_error", param: "model", code: "unsupported_endpoint" }
       );
     }
@@ -360,6 +558,180 @@ export function createXiaoYunQueOpenAIFetch({
       client = await getClient();
     } catch (err) {
       return mapXiaoYunQueErrorToOpenAI(err);
+    }
+
+    // Images API: POST /images/generations & POST /images/edits (sync -> b64_json or url)
+    if (method === "POST" && /\/images\/(generations|edits)$/.test(pathname)) {
+      const isEdit = /\/images\/edits$/.test(pathname);
+      const reqHeaders = new Headers(init?.headers || (input && typeof input === "object" ? input.headers : undefined));
+      const ct = (reqHeaders.get("content-type") || "").toLowerCase();
+
+      try {
+        let body = {};
+        let responseFormat = "b64_json";
+
+        if (ct.includes("multipart/form-data") || (typeof FormData !== "undefined" && init?.body instanceof FormData)) {
+          const form =
+            init.body instanceof FormData
+              ? init.body
+              : await new Request(reqUrl, { method, headers: reqHeaders, body: init.body }).formData();
+
+          const strField = (k) => {
+            const v = form.get(k);
+            return typeof v === "string" && v.trim() ? v.trim() : undefined;
+          };
+          body = {
+            prompt: strField("prompt") || "",
+            model: strField("model"),
+            n: strField("n") ?? strField("count"),
+            size: strField("size"),
+            ratio: strField("ratio"),
+            aspect_ratio: strField("aspect_ratio"),
+            resolution: strField("resolution"),
+            quality: strField("quality"),
+            effort: strField("effort") ?? strField("image_effort"),
+          };
+          if (strField("response_format")) {
+            responseFormat = strField("response_format").toLowerCase();
+          }
+
+          const refImages = [];
+          for (const [k, v] of form.entries()) {
+            if (k !== "image" && k !== "image[]") continue;
+            if (v && typeof v === "object" && typeof v.arrayBuffer === "function") {
+              const dataUrl = await blobPartToDataUrl(v);
+              if (dataUrl) refImages.push(dataUrl);
+            } else if (typeof v === "string" && v.trim()) {
+              refImages.push(v.trim());
+            }
+          }
+          if (refImages.length > 0) body.reference_images = refImages;
+        } else {
+          if (init?.body !== undefined) {
+            try {
+              const raw = typeof init.body === "string" ? init.body : Buffer.from(init.body).toString("utf8");
+              body = JSON.parse(raw);
+            } catch {
+              return openAIErrorResponse(400, "Invalid JSON body for image generation request.", { code: "invalid_json" });
+            }
+          }
+          if (typeof body?.response_format === "string" && body.response_format.trim()) {
+            responseFormat = body.response_format.trim().toLowerCase();
+          }
+
+          const refImages = [];
+          if (Array.isArray(body?.reference_images)) {
+            for (const item of body.reference_images) {
+              if (typeof item === "string" && item.trim()) refImages.push(item.trim());
+            }
+          }
+          if (Array.isArray(body?.images)) {
+            for (const item of body.images) {
+              if (typeof item === "string" && item.trim()) refImages.push(item.trim());
+              else if (item?.image_url) refImages.push(String(item.image_url).trim());
+              else if (item?.url) refImages.push(String(item.url).trim());
+            }
+          }
+          if (typeof body?.image === "string" && body.image.trim()) {
+            refImages.push(body.image.trim());
+          }
+          if (refImages.length > 0) body.reference_images = refImages;
+        }
+
+        if (isEdit && (!Array.isArray(body.reference_images) || body.reference_images.length === 0)) {
+          return openAIErrorResponse(400, "POST /v1/images/edits requires at least one image.", {
+            param: "image",
+            code: "missing_image",
+          });
+        }
+
+        const activeSlot = typeof getSlot === "function" ? await getSlot() : slot;
+        const mappedArgs = mapXiaoYunQueImageRequestArgs(body);
+        const created = await createImageHelper(client, mappedArgs, {
+          pool,
+          slot: activeSlot,
+          liveModelCheck: true,
+          signal: init?.signal,
+        });
+
+        const polled = await waitTaskHelper(
+          client,
+          {
+            task_id: created.task_id,
+            timeout_seconds: imagePollTimeoutSeconds,
+            interval_seconds: imagePollIntervalSeconds,
+            max_timeout_seconds: Math.max(240, imagePollTimeoutSeconds),
+          },
+          init?.signal
+        );
+
+        if (polled.status === "failed" || polled.status === "canceled" || polled.status === "interrupted") {
+          const code = polled.fail_reason?.code ?? null;
+          const msg =
+            polled.fail_reason?.message ||
+            `XiaoYunQue image generation failed (status: ${polled.status}).`;
+          const isPolicy = /safety|moderation|risk|nsfw|policy|审核|违规|敏感|14005/i.test(`${code ?? ""} ${msg}`);
+          return openAIErrorResponse(422, code !== null ? `[code ${code}] ${msg}` : msg, {
+            type: isPolicy ? "invalid_request_error" : "api_error",
+            code: isPolicy ? "content_policy_violation" : "image_generation_failed",
+            headers: { "X-Magpie-Sign-In": "kept" },
+          });
+        }
+
+        if (polled.status !== "completed") {
+          return openAIErrorResponse(
+            504,
+            `XiaoYunQue image task "${created.task_id}" timed out while in status "${polled.status}".`,
+            { type: "api_error", code: "image_generation_timeout", headers: { "X-Magpie-Sign-In": "kept" } }
+          );
+        }
+
+        const outImages = Array.isArray(polled.images) ? polled.images : [];
+        if (outImages.length === 0) {
+          return openAIErrorResponse(502, `Completed XiaoYunQue image task "${created.task_id}" returned no image URLs.`, {
+            type: "api_error",
+            code: "no_output",
+          });
+        }
+
+        const data = [];
+        for (const img of outImages) {
+          const url = img?.image_url;
+          if (!url) continue;
+          const revised = img?.revised_prompt ? { revised_prompt: img.revised_prompt } : {};
+          if (responseFormat === "url") {
+            data.push({ url, ...revised });
+          } else {
+            const mediaRes = await downloadFetch(url, { method: "GET", signal: init?.signal });
+            if (!mediaRes.ok) {
+              const txt = await mediaRes.text().catch(() => "");
+              return openAIErrorResponse(
+                mediaRes.status >= 400 ? mediaRes.status : 502,
+                client.redact(txt || `Failed to download image from upstream (HTTP ${mediaRes.status})`),
+                { type: "api_error", code: "image_download_failed" }
+              );
+            }
+            const buf = Buffer.from(await mediaRes.arrayBuffer());
+            data.push({ b64_json: buf.toString("base64"), ...revised });
+          }
+        }
+
+        return new Response(
+          JSON.stringify({
+            created: Math.floor(Date.now() / 1000),
+            data,
+          }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-xiaoyunque-task-id": String(created.task_id),
+            },
+          }
+        );
+      } catch (err) {
+        return mapXiaoYunQueErrorToOpenAI(err, (s) => client.redact(s));
+      }
     }
 
     if (method === "POST" && /\/videos$/.test(pathname)) {

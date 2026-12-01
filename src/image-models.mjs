@@ -368,7 +368,7 @@ export const STATIC_IMAGE_MODELS = [
     default_ratio_code: null,
     default_ratio: null,
     resolutions: [],
-    default_resolution: "3K",
+    default_resolution: null,
     efforts: [],
     default_effort: null,
     image_total_limit: null,
@@ -516,10 +516,20 @@ export function resolveAndValidateImageParams(
   }
 
   // Ratio (accepts string label like "16:9"/"1:1"/"adaptive"/"auto" or integer enum like 2/6/0)
+  // Models whose server capability list exposes no supported_ratio_list (e.g. Nano2, NanoPro,
+  // nova2_1, anycook_1_standard, anycook_1_creative) reject any ratio param with ret=2.
+  const modelSupportsRatio = Array.isArray(schema.supported_ratio_codes) && schema.supported_ratio_codes.length > 0;
   const rawRatioInput = args.ratio ?? args.aspect_ratio;
+  const warnings = warning ? [warning] : [];
   let ratioCode;
   let ratioLabel;
-  if (rawRatioInput === undefined || rawRatioInput === null || String(rawRatioInput).trim() === "") {
+  if (!modelSupportsRatio) {
+    if (rawRatioInput !== undefined && rawRatioInput !== null && String(rawRatioInput).trim() !== "") {
+      warnings.push(
+        `Image model "${schema.key}" does not expose selectable ratios on XiaoYunQue; omitted ratio "${rawRatioInput}".`
+      );
+    }
+  } else if (rawRatioInput === undefined || rawRatioInput === null || String(rawRatioInput).trim() === "") {
     if (schema.default_ratio_code !== null && schema.default_ratio_code !== undefined) {
       ratioCode = schema.default_ratio_code;
       ratioLabel = IMAGE_RATIO_CODE_MAP[ratioCode];
@@ -533,11 +543,7 @@ export function resolveAndValidateImageParams(
         `Invalid 'ratio' ("${rawRatioInput}") for image model "${schema.key}". Allowed values: ${allowedStr}.`
       );
     }
-    if (
-      Array.isArray(schema.supported_ratio_codes) &&
-      schema.supported_ratio_codes.length > 0 &&
-      !schema.supported_ratio_codes.includes(parsed.code)
-    ) {
+    if (!schema.supported_ratio_codes.includes(parsed.code)) {
       throw new Error(
         `Invalid 'ratio' ("${rawRatioInput}" -> ${parsed.label}) for image model "${schema.key}". Allowed values: ${schema.ratios.join(", ")}.`
       );
@@ -547,8 +553,16 @@ export function resolveAndValidateImageParams(
   }
 
   // Resolution (uppercase e.g. "1K", "1.5K", "2K", "3K", "4K")
+  const modelSupportsResolution =
+    (Array.isArray(schema.resolutions) && schema.resolutions.length > 0) || Boolean(schema.default_resolution);
   let resolution;
-  if (args.resolution !== undefined && args.resolution !== null && String(args.resolution).trim() !== "") {
+  if (!modelSupportsResolution) {
+    if (args.resolution !== undefined && args.resolution !== null && String(args.resolution).trim() !== "") {
+      warnings.push(
+        `Image model "${schema.key}" does not expose selectable resolutions on XiaoYunQue; omitted resolution "${args.resolution}".`
+      );
+    }
+  } else if (args.resolution !== undefined && args.resolution !== null && String(args.resolution).trim() !== "") {
     const upper = String(args.resolution).trim().toUpperCase();
     if (Array.isArray(schema.resolutions) && schema.resolutions.length > 0 && !schema.resolutions.includes(upper)) {
       throw new Error(
@@ -600,6 +614,6 @@ export function resolveAndValidateImageParams(
     effort,
     generate_image_count: generateImageCount,
     reference_images: refImages,
-    warning,
+    warning: warnings.length > 0 ? warnings.join(" ") : undefined,
   };
 }

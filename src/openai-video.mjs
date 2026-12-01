@@ -65,13 +65,18 @@ function snapImageResolution(inferredRes, allowedResolutions = []) {
 export function parseOpenAISizeToImageParams(rawSize, schema = null) {
   const s = String(rawSize || "").trim().toLowerCase();
   if (!s) return {};
+  const modelDisallowsRatio = Boolean(
+    schema && Array.isArray(schema.supported_ratio_codes) && schema.supported_ratio_codes.length === 0
+  );
   if (s === "auto" || s === "adaptive") {
+    if (modelDisallowsRatio) return {};
     if (!schema?.ratios?.length || schema.ratios.includes("adaptive")) {
       return { ratio: "adaptive" };
     }
     return {};
   }
   if (/^\d+(?:\.\d+)?:\d+(?:\.\d+)?$/.test(s)) {
+    if (modelDisallowsRatio) return {};
     if (schema?.ratios?.length) {
       const exact = schema.ratios.find((r) => r.toLowerCase() === s);
       if (exact) return { ratio: exact };
@@ -81,7 +86,12 @@ export function parseOpenAISizeToImageParams(rawSize, schema = null) {
     return { ratio: s };
   }
   if (/^(1k|1\.5k|2k|3k|4k)$/.test(s)) {
-    return { resolution: snapImageResolution(s.toUpperCase(), schema?.resolutions) ?? s.toUpperCase() };
+    const resolution = schema?.resolutions?.length
+      ? snapImageResolution(s.toUpperCase(), schema.resolutions)
+      : schema
+      ? undefined
+      : s.toUpperCase();
+    return resolution ? { resolution } : {};
   }
   const m = s.match(/^(\d+)\s*[x×*]\s*(\d+)$/);
   if (!m) return {};
@@ -89,7 +99,7 @@ export function parseOpenAISizeToImageParams(rawSize, schema = null) {
   const h = Number(m[2]);
   if (!w || !h) return {};
 
-  const ratio = snapImageRatio(w / h, schema?.ratios);
+  const ratio = modelDisallowsRatio ? undefined : snapImageRatio(w / h, schema?.ratios);
   const longSide = Math.max(w, h);
   let inferredRes = "1K";
   if (longSide >= 3200) inferredRes = "4K";
@@ -102,7 +112,7 @@ export function parseOpenAISizeToImageParams(rawSize, schema = null) {
     : undefined;
 
   return {
-    ratio,
+    ...(ratio ? { ratio } : {}),
     ...(resolution ? { resolution } : {}),
   };
 }
@@ -508,7 +518,7 @@ export function createXiaoYunQueOpenAIFetch({
   pool = null,
   slot = null,
   downloadFetch = fetch,
-  imagePollTimeoutSeconds = 240,
+  imagePollTimeoutSeconds = 300,
   imagePollIntervalSeconds = 2,
 } = {}) {
   const taskModels = new Map();

@@ -2868,6 +2868,39 @@ test("auth.loader OpenAI images adapter: POST /images/generations, POST /images/
     body: JSON.stringify({ model: "seedream_5.5", prompt: "missing img" }),
   });
   assert.equal(badEdit.status, 400);
+
+  // 5. Ratio-less models (Nano2 / NanoPro / nova2_1 / anycook_1_creative): omit ratio even when OpenAI size is supplied
+  const nano2Res = await oaiFetch(`${f.baseUrl}/v1/images/generations`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "Nano2",
+      prompt: "Blue origami crane",
+      size: "1024x1024",
+      n: 1,
+    }),
+  });
+  assert.equal(nano2Res.status, 200);
+  assert.equal(capturedSubmits[2].general_agent_settings.image_model, "Nano2");
+  assert.equal(capturedSubmits[2].general_agent_settings.ratio, undefined);
+  assert.equal(capturedSubmits[2].general_agent_settings.resolution, "1K");
+
+  const creativeValidated = _internal.resolveAndValidateImageParams({
+    model: "anycook_1_creative",
+    prompt: "Creative poster",
+    ratio: "1:1",
+    resolution: "2K",
+  });
+  assert.equal(creativeValidated.ratio_code, undefined);
+  assert.equal(creativeValidated.resolution, undefined);
+  assert.match(creativeValidated.warning || "", /omitted ratio/i);
+
+  const sd45Mapped = _internal.mapXiaoYunQueImageRequestArgs({
+    model: "seedream_4.5",
+    prompt: "Square request snapped to closest allowed ratio",
+    size: "1024x1024",
+  });
+  assert.ok(["4:3", "3:4"].includes(sd45Mapped.ratio));
 });
 
 

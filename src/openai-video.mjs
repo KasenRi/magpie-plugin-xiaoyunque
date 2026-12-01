@@ -1,4 +1,5 @@
 import { STATIC_VIDEO_MODELS, findStaticModel } from "./models.mjs";
+import { combineAbortSignal } from "./client.mjs";
 import {
   DEFAULT_IMAGE_MODEL,
   STATIC_IMAGE_MODELS,
@@ -536,7 +537,7 @@ export function createXiaoYunQueOpenAIFetch({
   pool = null,
   slot = null,
   downloadFetch = fetch,
-  imagePollTimeoutSeconds = 300,
+  imagePollTimeoutSeconds = 240,
   imagePollIntervalSeconds = 2,
 } = {}) {
   const taskModels = new Map();
@@ -735,7 +736,11 @@ export function createXiaoYunQueOpenAIFetch({
             for (let dlAttempt = 0; dlAttempt < 3; dlAttempt++) {
               try {
                 const headers = dlAttempt > 0 ? { Connection: "close" } : undefined;
-                mediaRes = await downloadFetch(url, { method: "GET", ...(headers ? { headers } : {}), signal: init?.signal });
+                mediaRes = await downloadFetch(url, {
+                  method: "GET",
+                  ...(headers ? { headers } : {}),
+                  signal: combineAbortSignal(init?.signal, 60_000),
+                });
                 if (mediaRes.ok || (mediaRes.status < 500 && mediaRes.status !== 429)) break;
               } catch (dlErr) {
                 lastDlErr = dlErr;

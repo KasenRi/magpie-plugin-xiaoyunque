@@ -2903,5 +2903,60 @@ test("auth.loader OpenAI images adapter: POST /images/generations, POST /images/
   assert.ok(["4:3", "3:4"].includes(sd45Mapped.ratio));
 });
 
+test("network errors: retries ECONNRESET with Connection: close and maps exhausted errors to 502/504 (never 400)", async () => {
+  const origFetch = globalThis.fetch;
+  let calls = 0;
+  let retryHadClose = false;
+  try {
+    globalThis.fetch = async (_url, init) => {
+      calls += 1;
+      if (calls === 1) {
+        throw new Error("ECONNRESET: The socket connection was closed unexpectedly.");
+      }
+      if (init?.headers?.Connection === "close") {
+        retryHadClose = true;
+      }
+      return new Response(JSON.stringify({ ret: "0", data: { ok: true } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const client = new _internal.XiaoYunQueClient({
+      baseUrl: "https://mock.xyq.test",
+      skillBaseUrl: "https://mock.xyq.test",
+      accessKey: "ak_test_retry_123",
+      networkRetryDelaysMs: [1, 1],
+    });
+    const res = await client.post("/api/biz/v1/skill/submit_run", { prompt: "hi" });
+    assert.equal(res.ok, true);
+    assert.equal(calls, 2);
+    assert.equal(retryHadClose, true);
+
+    globalThis.fetch = async () => {
+      throw new Error("ECONNRESET: The socket connection was closed unexpectedly.");
+    };
+    let caught;
+    try {
+      await client.post("/api/biz/v1/skill/submit_run", { prompt: "hi" });
+    } catch (e) {
+      caught = e;
+    }
+    assert.equal(caught?.name, "XiaoYunQueNetworkError");
+    assert.equal(caught?.status, 502);
+    const oaiReset = _internal.mapXiaoYunQueErrorToOpenAI(caught);
+    assert.equal(oaiReset.status, 502);
+    assert.equal((await oaiReset.json()).error.code, "upstream_network_error");
+
+    const oaiTimeout = _internal.mapXiaoYunQueErrorToOpenAI(
+      Object.assign(new Error("The operation timed out."), { name: "TimeoutError" })
+    );
+    assert.equal(oaiTimeout.status, 504);
+    assert.equal((await oaiTimeout.json()).error.code, "upstream_timeout");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 
 

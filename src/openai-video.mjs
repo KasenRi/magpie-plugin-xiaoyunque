@@ -443,6 +443,24 @@ export function mapXiaoYunQueErrorToOpenAI(err, redactFn) {
     });
   }
   if (
+    err?.isNetworkError ||
+    err?.name === "XiaoYunQueNetworkError" ||
+    err?.name === "TimeoutError" ||
+    /ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|ENOTFOUND|socket connection was closed|unexpected eof|TLS connect error|SSL routines|unable to connect|other side closed|connection reset|fetch failed|timed?\s*out/i.test(
+      rawMessage
+    )
+  ) {
+    const isTimeout =
+      Boolean(err?.isTimeout) ||
+      err?.name === "TimeoutError" ||
+      /ETIMEDOUT|timed?\s*out|TimeoutError/i.test(rawMessage);
+    return openAIErrorResponse(isTimeout ? 504 : 502, rawMessage, {
+      type: "api_error",
+      code: isTimeout ? "upstream_timeout" : "upstream_network_error",
+      headers: { "X-Magpie-Sign-In": "kept" },
+    });
+  }
+  if (
     err?.name !== "XiaoYunQueApiError" ||
     /^(?:Invalid|Missing|Mode|Too many|Total reference|Unsupported|Combined reference|Parameter)/i.test(rawMessage) ||
     err?.status === 400
@@ -712,7 +730,24 @@ export function createXiaoYunQueOpenAIFetch({
           if (responseFormat === "url") {
             data.push({ url, ...revised });
           } else {
-            const mediaRes = await downloadFetch(url, { method: "GET", signal: init?.signal });
+            let mediaRes;
+            let lastDlErr;
+            for (let dlAttempt = 0; dlAttempt < 3; dlAttempt++) {
+              try {
+                const headers = dlAttempt > 0 ? { Connection: "close" } : undefined;
+                mediaRes = await downloadFetch(url, { method: "GET", ...(headers ? { headers } : {}), signal: init?.signal });
+                if (mediaRes.ok || (mediaRes.status < 500 && mediaRes.status !== 429)) break;
+              } catch (dlErr) {
+                lastDlErr = dlErr;
+                if (init?.signal?.aborted) throw dlErr;
+              }
+              if (dlAttempt < 2) {
+                await new Promise((r) => setTimeout(r, 800 * (dlAttempt + 1)));
+              }
+            }
+            if (!mediaRes) {
+              throw lastDlErr || new Error("Failed to download generated image from XiaoYunQue CDN.");
+            }
             if (!mediaRes.ok) {
               const txt = await mediaRes.text().catch(() => "");
               return openAIErrorResponse(

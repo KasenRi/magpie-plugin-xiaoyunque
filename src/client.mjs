@@ -317,6 +317,67 @@ export function combineAbortSignal(signal, timeoutMs = DEFAULT_TIMEOUT_MS) {
 const LOGIN_ERROR_CODES = new Set(["1002", "1015", "34010105"]);
 const ANTIBOT_ERROR_CODES = new Set(["16012", "16013", "16014", "16015"]);
 
+export class XiaoYunQueNetworkError extends Error {
+  constructor(message, { status = 502, code = "", isTimeout = false, retryable = true, extraSecrets = [] } = {}) {
+    const safeMessage = redactSecrets(String(message || "Network error"), extraSecrets);
+    super(safeMessage);
+    this.name = "XiaoYunQueNetworkError";
+    this.isNetworkError = true;
+    this.isTimeout = Boolean(isTimeout);
+    this.status = isTimeout ? 504 : status;
+    this.code = String(code || (isTimeout ? "ETIMEDOUT" : "ECONNRESET"));
+    this.retryable = Boolean(retryable);
+  }
+}
+
+export function classifyTransportError(err) {
+  const name = String(err?.name || "");
+  const code = String(err?.code || err?.cause?.code || "").toUpperCase();
+  const msg = `${err?.message || ""} ${err?.cause?.message || ""}`;
+  const isTimeout =
+    name === "TimeoutError" ||
+    code === "ETIMEDOUT" ||
+    code === "UND_ERR_CONNECT_TIMEOUT" ||
+    code === "UND_ERR_HEADERS_TIMEOUT" ||
+    /timed?\s*out|TimeoutError|operation was aborted due to timeout/i.test(msg);
+  const isEarlySocketReset =
+    ["ECONNRESET", "ECONNREFUSED", "EPIPE", "EAI_AGAIN", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_SOCKET"].includes(code) ||
+    /ECONNRESET|ECONNREFUSED|EPIPE|EAI_AGAIN|ENOTFOUND|socket connection was closed|unexpected eof|TLS connect error|SSL routines|unable to connect|other side closed|connection reset|fetch failed/i.test(msg);
+  return {
+    isTimeout,
+    isEarlySocketReset,
+    isNetwork: isTimeout || isEarlySocketReset,
+    code: code || (isTimeout ? "ETIMEDOUT" : isEarlySocketReset ? "ECONNRESET" : ""),
+  };
+}
+
+function sleepWithAbort(ms, signal) {
+  if (!ms || ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || Object.assign(new Error("The operation was aborted."), { name: "AbortError" }));
+      return;
+    }
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      cleanup();
+      reject(signal.reason || Object.assign(new Error("The operation was aborted."), { name: "AbortError" }));
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
 export class XiaoYunQueApiError extends Error {
   constructor({
     status = 200,
@@ -858,16 +919,51 @@ export class XiaoYunQueClient {
       });
     }
 
-    let res;
-    try {
-      res = await fetch(targetUrl, fetchInit);
-    } catch (err) {
-      if (err?.name === "AbortError" || signal?.aborted) {
-        throw err;
-      }
-      throw new Error(
-        `XiaoYunQue request failed (${method} ${cleanPath}): ${this.redact(err?.message || String(err))}`
+    const upperMethod = String(method || "POST").toUpperCase();
+    const isIdempotent =
+      upperMethod === "GET" ||
+      upperMethod === "HEAD" ||
+      /(?:get_thread|get_task|get_available_model_list|get_user_workspace|upload_file|user_credit|user_info|estimate)/i.test(
+        cleanPath
       );
+    const delays = Array.isArray(this.options?.networkRetryDelaysMs)
+      ? this.options.networkRetryDelaysMs
+      : [800, 2000, 3500];
+    const maxRetries = Math.min(isIdempotent ? 3 : 2, delays.length);
+
+    let res;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const attemptHeaders = attempt > 0 ? { ...reqHeaders, Connection: "close" } : reqHeaders;
+      const attemptInit = {
+        ...fetchInit,
+        headers: attemptHeaders,
+        signal: combineAbortSignal(signal, timeoutMs),
+      };
+      try {
+        res = await fetch(targetUrl, attemptInit);
+        break;
+      } catch (err) {
+        if (signal?.aborted) {
+          throw err;
+        }
+        const info = classifyTransportError(err);
+        if (err?.name === "AbortError" && !info.isTimeout) {
+          throw err;
+        }
+        const canRetry = isIdempotent ? info.isNetwork : info.isEarlySocketReset;
+        if (canRetry && attempt < maxRetries) {
+          await sleepWithAbort(delays[attempt], signal);
+          continue;
+        }
+        throw new XiaoYunQueNetworkError(
+          `XiaoYunQue request failed (${method} ${cleanPath}): ${this.redact(err?.message || String(err))}`,
+          {
+            isTimeout: info.isTimeout,
+            code: info.code,
+            extraSecrets: Array.from(this._knownSecrets),
+          }
+        );
+      }
     }
 
     const rawText = await res.text();
